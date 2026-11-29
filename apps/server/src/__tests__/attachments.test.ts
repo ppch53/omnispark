@@ -341,7 +341,7 @@ describe("attachments", () => {
     const urlRes = await s.h.request("GET", `/api/attachments/${r.attId}/url`, { token: s.token });
     expect(urlRes.status).toBe(200);
     const urlBody = jb<{ url: string; expiresAt: number }>()(await urlRes.json());
-    expect(urlBody.url).toContain("https://r2.test/");
+    expect(urlBody.url).toContain(`/api/attachments/${r.attId}/content?`);
     const now = s.h.clock.now();
     expect(urlBody.expiresAt).toBe(now + 300_000);
 

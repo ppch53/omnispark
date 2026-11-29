@@ -7,7 +7,7 @@ export interface ObjectStore {
     key: string,
     o: { expiresInSec: number; responseContentType?: string; responseContentDisposition?: string },
   ): Promise<string>;
-  getObject(key: string, o: { maxBytes: number }): Promise<{ bytes: Uint8Array; etag: string | null } | null>;
+  getObject(key: string, o: { maxBytes: number; signal?: AbortSignal }): Promise<{ bytes: Uint8Array; etag: string | null } | null>;
   putObject(
     key: string,
     bytes: Uint8Array,

@@ -113,6 +113,7 @@ export function createTestHarness(overrides: {
   objectStore?: import("../deps.js").AppDeps["objectStore"];
   sseLimits?: Partial<import("../deps.js").AppDeps["limits"]["sse"]>;
   ssePingMs?: number;
+  searchLimits?: { pageTimeoutMs: number; phaseBudgetMs: number };
 } = {}): TestHarness {
   const clock = new FakeClock();
   const db = openDatabase(":memory:");
@@ -146,6 +147,7 @@ export function createTestHarness(overrides: {
       ssePingMs: overrides.ssePingMs ?? 15_000,
       wsAuthTimeoutMs: 400,
       wsIdleTimeoutMs: 600,
+      search: overrides.searchLimits,
     },
     extractor: createWorkerExtractor(),
   };

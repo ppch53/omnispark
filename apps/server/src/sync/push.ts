@@ -126,11 +126,16 @@ export function handleSyncPush(deps: AppDeps, userId: string, rawBody: string): 
       throw new ApiException(409, "sync_cursor_stale");
     }
 
+    deps.db
+      .prepare(
+        "DELETE FROM idempotency_keys WHERE user_id = ? AND scope = 'sync:push' AND key = ? AND created_at <= ?",
+      )
+      .run(userId, body.idempotencyKey, now - IDEMPOTENCY_TTL_MS);
     const idem = deps.db
       .prepare(
-        "SELECT * FROM idempotency_keys WHERE user_id = ? AND scope = 'sync:push' AND key = ? AND created_at > ?",
+        "SELECT * FROM idempotency_keys WHERE user_id = ? AND scope = 'sync:push' AND key = ?",
       )
-      .get(userId, body.idempotencyKey, now - IDEMPOTENCY_TTL_MS) as
+      .get(userId, body.idempotencyKey) as
       | { request_hash: string; result_json: string }
       | undefined;
     if (idem) {

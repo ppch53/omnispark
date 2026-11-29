@@ -10,10 +10,9 @@ import { ApiException } from "../lib/errors.js";
 import { parseJson } from "../lib/validate.js";
 import { enforceRateLimit } from "../lib/ratelimit.js";
 import { searchSearxng, searchTavily, searchBocha, isSafeHttpUrl, type RawResult } from "./engines.js";
-import { fetchPage, sanitizePageText } from "./fetch.js";
+import { fetchPage, sanitizePageText, searchLimits } from "./fetch.js";
 import { sanitizeForContext } from "./html-text.js";
 
-const FETCH_PHASE_BUDGET_MS = 8_000;
 const EXCERPT_CHARS = 4000;
 const MARKER_BEGIN = "<<<UNTRUSTED_WEB_CONTENT_BEGIN>>>";
 const MARKER_END = "<<<UNTRUSTED_WEB_CONTENT_END>>>";
@@ -98,12 +97,21 @@ export function createSearchRoutes(deps: AppDeps): Hono<{ Variables: AppVariable
     const fetchCount = Math.min(body.fetchTopPages, 3, norm.length);
     const excerpts = new Map<number, string>();
     if (fetchCount > 0) {
-      await Promise.all(
-        norm.slice(0, fetchCount).map(async (r, i) => {
-          const page = await fetchPage(deps, r.url, FETCH_PHASE_BUDGET_MS, userId);
-          if (page) excerpts.set(i, truncate(sanitizePageText(page.text), EXCERPT_CHARS));
-        }),
-      );
+      const phaseController = new AbortController();
+      const deadlineAt = Date.now() + searchLimits(deps).phaseBudgetMs;
+      const phaseTimer = setTimeout(() => phaseController.abort(), searchLimits(deps).phaseBudgetMs);
+      phaseTimer.unref?.();
+      try {
+        await Promise.all(
+          norm.slice(0, fetchCount).map(async (r, i) => {
+            const page = await fetchPage(deps, r.url, { signal: phaseController.signal, deadlineAt }, userId);
+            if (page) excerpts.set(i, truncate(sanitizePageText(page.text), EXCERPT_CHARS));
+          }),
+        );
+      } finally {
+        clearTimeout(phaseTimer);
+        phaseController.abort();
+      }
     }
 
     const citations = norm.map((r, i) => {

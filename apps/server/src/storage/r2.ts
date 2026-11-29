@@ -29,7 +29,9 @@ export class R2ObjectStore implements ObjectStore {
   private base: string;
   private fetchFn: typeof fetch;
 
-  constructor(config: R2Config, fetchFn: typeof fetch = fetch) {
+  private timeoutMs: number;
+
+  constructor(config: R2Config, fetchFn: typeof fetch = fetch, opts: { timeoutMs?: number } = {}) {
     this.client = new AwsClient({
       accessKeyId: config.accessKeyId,
       secretAccessKey: config.secretAccessKey,
@@ -38,19 +40,26 @@ export class R2ObjectStore implements ObjectStore {
     });
     this.base = `${stripTrailingSlash(config.endpoint)}/${config.bucket}`;
     this.fetchFn = fetchFn;
+    this.timeoutMs = opts.timeoutMs ?? TIMEOUT_MS;
   }
 
   private objectUrl(key: string): string {
     return `${this.base}/${encodeKey(key)}`;
   }
 
-  private async signedFetch(url: string, init: Parameters<AwsClient["sign"]>[1] & { signQuery?: boolean }, timeoutMs = TIMEOUT_MS): Promise<Response> {
+  private async signedFetch(
+    url: string,
+    init: Parameters<AwsClient["sign"]>[1] & { signQuery?: boolean },
+    timeoutMs = TIMEOUT_MS,
+    signal?: AbortSignal,
+  ): Promise<Response> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref?.();
     try {
       const signed = await this.client.sign(url, init);
-      return await this.fetchFn(signed, { signal: controller.signal });
+      const combined = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+      return await this.fetchFn(signed, { signal: combined });
     } finally {
       clearTimeout(timer);
     }
@@ -93,31 +102,59 @@ export class R2ObjectStore implements ObjectStore {
     return signed.url;
   }
 
-  async getObject(key: string, o: { maxBytes: number }): Promise<{ bytes: Uint8Array; etag: string | null } | null> {
-    const res = await this.signedFetch(this.objectUrl(key), { method: "GET" });
-    if (res.status === 404) return null;
-    if (!res.ok) throw new Error(`r2 getObject failed: ${res.status}`);
-    if (!res.body) throw new Error("r2 getObject: no body");
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.length;
-      if (total > o.maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new ObjectTooLargeError();
+  async getObject(key: string, o: { maxBytes: number; signal?: AbortSignal }): Promise<{ bytes: Uint8Array; etag: string | null } | null> {
+    // one deadline covers headers AND the body read
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    timer.unref?.();
+    const combined = o.signal ? AbortSignal.any([controller.signal, o.signal]) : controller.signal;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    // proactively cancel the body stream on abort: pending read() calls then resolve,
+    // even when the underlying fetch implementation does not propagate the signal itself
+    const onAbort = () => {
+      void reader?.cancel().catch(() => {});
+    };
+    combined.addEventListener("abort", onAbort);
+    try {
+      const signed = await this.client.sign(this.objectUrl(key), { method: "GET" });
+      const res = await this.fetchFn(signed, { signal: combined });
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error(`r2 getObject failed: ${res.status}`);
+      if (!res.body) throw new Error("r2 getObject: no body");
+      reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        if (combined.aborted) throw new Error("aborted");
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (combined.aborted) throw new Error("aborted");
+        total += value.length;
+        if (total > o.maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new ObjectTooLargeError();
+        }
+        chunks.push(value);
       }
-      chunks.push(value);
+      if (combined.aborted) throw new Error("aborted");
+      const bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const c of chunks) {
+        bytes.set(c, offset);
+        offset += c.length;
+      }
+      return { bytes, etag: res.headers.get("etag") };
+    } finally {
+      clearTimeout(timer);
+      combined.removeEventListener("abort", onAbort);
+      if (reader) {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
     }
-    const bytes = new Uint8Array(total);
-    let offset = 0;
-    for (const c of chunks) {
-      bytes.set(c, offset);
-      offset += c.length;
-    }
-    return { bytes, etag: res.headers.get("etag") };
   }
 
   async putObject(

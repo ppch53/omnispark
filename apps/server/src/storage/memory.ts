@@ -53,7 +53,8 @@ export class MemoryObjectStore implements ObjectStore {
     return `https://r2.test/${this.bucket}/${key}?sig=get`;
   }
 
-  async getObject(key: string, o: { maxBytes: number }) {
+  async getObject(key: string, o: { maxBytes: number; signal?: AbortSignal }) {
+    if (o.signal?.aborted) throw new Error("aborted");
     const obj = this.objects.get(key);
     if (!obj) return null;
     if (obj.bytes.length > o.maxBytes) throw new ObjectTooLargeError();

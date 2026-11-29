@@ -77,6 +77,21 @@ export function validateAccessToken(
   return { ok: true, user, device, accessExpiresAt: at.expires_at };
 }
 
+export function sessionState(db: Db, deviceId: string, userId: string): "active" | "revoked" | "disabled" {
+  const row = db
+    .prepare(
+      `SELECT d.revoked_at AS revoked_at, u.disabled_at AS disabled_at
+       FROM device_sessions d JOIN users u ON u.id = d.user_id
+       WHERE d.id = ? AND d.user_id = ?`,
+    )
+    .get(deviceId, userId) as { revoked_at: number | null; disabled_at: number | null } | undefined;
+  if (!row) return "revoked";
+  // disable revokes all sessions of the user; report the more specific cause
+  if (row.disabled_at != null) return "disabled";
+  if (row.revoked_at != null) return "revoked";
+  return "active";
+}
+
 export type RefreshRotation =
   | { ok: true; accessToken: string; refreshToken: string; accessExpiresAt: number; device: DeviceSessionRow; user: UserRow }
   | { ok: false; error: "unauthorized" | "refresh_token_reused" | "account_disabled" };

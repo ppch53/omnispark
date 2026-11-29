@@ -71,6 +71,7 @@ export interface AttachmentRow {
   height: number | null;
   created_at: number;
   verifying_at: number | null;
+  verify_claim: string | null;
   ready_at: number | null;
   deleted_at: number | null;
 }

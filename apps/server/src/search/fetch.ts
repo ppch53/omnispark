@@ -10,7 +10,6 @@ export interface FetchedPage {
 
 const MAX_PAGE_BYTES = 2 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
-const PER_PAGE_TIMEOUT_MS = 5_000;
 
 function isHtml(contentType: string | null): boolean {
   return contentType != null && contentType.toLowerCase().includes("text/html");
@@ -26,21 +25,33 @@ function resolveRedirect(location: string, base: string): string | null {
   }
 }
 
+export function searchLimits(deps: AppDeps): { pageTimeoutMs: number; phaseBudgetMs: number } {
+  return deps.limits.search ?? { pageTimeoutMs: 5_000, phaseBudgetMs: 8_000 };
+}
+
 /**
  * Fetch one page through the SSRF-protected outbound client with a manual
- * redirect loop (each hop re-validated). null on any failure/unsupported type.
+ * redirect loop (each hop re-validated). One deadline covers all hops and the
+ * body read; the phase signal aborts everything. null on any failure/unsupported type.
  */
-export async function fetchPage(deps: AppDeps, url: string, totalDeadlineMs: number, userId?: string): Promise<FetchedPage | null> {
-  const started = Date.now();
+export async function fetchPage(
+  deps: AppDeps,
+  url: string,
+  phase: { signal: AbortSignal; deadlineAt: number },
+  userId?: string,
+): Promise<FetchedPage | null> {
+  const pageDeadline = Math.min(Date.now() + searchLimits(deps).pageTimeoutMs, phase.deadlineAt);
+  const controller = new AbortController();
+  const onPhaseAbort = () => controller.abort();
+  if (phase.signal.aborted) controller.abort();
+  else phase.signal.addEventListener("abort", onPhaseAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), Math.max(1, pageDeadline - Date.now()));
+  timer.unref?.();
   let current = url;
   try {
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-      const remaining = totalDeadlineMs - (Date.now() - started);
+      const remaining = pageDeadline - Date.now();
       if (remaining <= 0) return null;
-      const timeoutMs = Math.min(PER_PAGE_TIMEOUT_MS, remaining);
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      timer.unref?.();
       let res;
       try {
         res = await deps.outbound.request(current, {
@@ -53,12 +64,10 @@ export async function fetchPage(deps: AppDeps, url: string, totalDeadlineMs: num
           signal: controller.signal,
           connectTimeoutMs: Math.min(5000, remaining),
           headersTimeoutMs: Math.min(10_000, remaining),
-          totalTimeoutMs: timeoutMs,
+          totalTimeoutMs: remaining,
         });
       } catch {
         return null;
-      } finally {
-        clearTimeout(timer);
       }
       if ([301, 302, 303, 307, 308].includes(res.status)) {
         const loc = res.headers["location"];
@@ -84,11 +93,17 @@ export async function fetchPage(deps: AppDeps, url: string, totalDeadlineMs: num
         return { url: current, html, text: htmlToText(html), bytes: bytes.length };
       } catch {
         return null;
+      } finally {
+        res.release();
       }
     }
     return null;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
+    phase.signal.removeEventListener("abort", onPhaseAbort);
+    controller.abort();
   }
 }
 

@@ -28,6 +28,7 @@ export const SAFE_ERROR_MESSAGES: Record<string, string> = {
   too_many_concurrent_requests: "Too many concurrent requests",
   search_unavailable: "Search is unavailable",
   storage_unavailable: "Storage is not configured",
+  unavailable: "Service unavailable",
   upstream_error: "Upstream provider error",
   internal: "Internal error",
 };

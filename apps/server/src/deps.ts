@@ -63,6 +63,7 @@ export interface AppDeps {
     ssePingMs: number;
     wsAuthTimeoutMs?: number;
     wsIdleTimeoutMs?: number;
+    search?: { pageTimeoutMs: number; phaseBudgetMs: number };
   };
   extractor: DocumentExtractor;
 }

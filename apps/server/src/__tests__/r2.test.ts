@@ -147,6 +147,34 @@ describe("R2ObjectStore against fake S3", () => {
     }
   });
 
+  it("getObject timeout covers a stalling body read and cancels the stream", async () => {
+    let cancelled = false;
+    const stallFetch = (() =>
+      Promise.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array([1, 2, 3]));
+              // never enqueues again — simulates a stalled body
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/octet-stream" } },
+        ),
+      )) as typeof fetch;
+    const store = new R2ObjectStore(
+      { endpoint: "http://r2.test", bucket: "b", accessKeyId: "ak", secretAccessKey: "sk", accountId: "acc" },
+      stallFetch,
+      { timeoutMs: 200 },
+    );
+    const started = Date.now();
+    await expect(store.getObject("users/u1/file", { maxBytes: 1024 })).rejects.toThrow();
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(cancelled).toBe(true);
+  });
+
   it("presigned URLs carry X-Amz-Signature, X-Amz-Expires and signed content-type/content-length/host headers", async () => {
     const s3 = await createFakeS3();
     try {

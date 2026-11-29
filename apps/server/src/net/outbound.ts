@@ -158,24 +158,35 @@ export function createOutboundClient(opts: OutboundOptions = {}) {
     const release = () => {
       if (released) return;
       released = true;
+      if (totalTimer) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
+      }
       releaseSlot(init.userId);
       void agent.close().catch(() => {});
     };
 
-    // total timeout aborts the request
     let totalTimer: NodeJS.Timeout | null = null;
     let signal = init.signal;
     let combinedController: AbortController | null = null;
-    if (init.totalTimeoutMs != null) {
+    if (init.signal != null || init.totalTimeoutMs != null) {
       combinedController = new AbortController();
       if (signal) {
         if (signal.aborted) combinedController.abort();
         else signal.addEventListener("abort", () => combinedController!.abort(), { once: true });
       }
-      totalTimer = setTimeout(() => combinedController!.abort(), init.totalTimeoutMs);
-      totalTimer.unref?.();
+      if (init.totalTimeoutMs != null) {
+        totalTimer = setTimeout(() => combinedController!.abort(), init.totalTimeoutMs);
+        totalTimer.unref?.();
+      }
       signal = combinedController.signal;
     }
+    const clearTotalTimer = () => {
+      if (totalTimer) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
+      }
+    };
 
     try {
       const res = await undiciRequest(parsed.toString(), {
@@ -187,19 +198,33 @@ export function createOutboundClient(opts: OutboundOptions = {}) {
         headersTimeout: init.headersTimeoutMs ?? 10_000,
         bodyTimeout: init.bodyTimeoutMs ?? init.headersTimeoutMs ?? 10_000,
       });
-      if (totalTimer) clearTimeout(totalTimer);
       const headers: Record<string, string> = {};
       for (const [k, v] of Object.entries(res.headers)) {
         if (typeof v === "string") headers[k.toLowerCase()] = v;
         else if (Array.isArray(v)) headers[k.toLowerCase()] = v.join(", ");
       }
       const bodyStream = res.body;
+      let abortedMidBody = false;
+      combinedController?.signal.addEventListener(
+        "abort",
+        () => {
+          abortedMidBody = true;
+          bodyStream.on("error", () => {});
+          bodyStream.destroy();
+        },
+        { once: true },
+      );
       const iterable = (async function* (): AsyncIterable<Uint8Array> {
         try {
           for await (const chunk of bodyStream) {
             yield chunk instanceof Uint8Array ? chunk : Buffer.from(chunk);
           }
+          if (abortedMidBody) throw new OutboundError("timeout");
+        } catch (e) {
+          if (abortedMidBody) throw new OutboundError("timeout");
+          throw e;
         } finally {
+          clearTotalTimer();
           release();
         }
       })();
@@ -219,7 +244,7 @@ export function createOutboundClient(opts: OutboundOptions = {}) {
         },
       };
     } catch (e) {
-      if (totalTimer) clearTimeout(totalTimer);
+      clearTotalTimer();
       release();
       if (e instanceof OutboundError) throw e;
       const msg = String((e as Error)?.name ?? "");

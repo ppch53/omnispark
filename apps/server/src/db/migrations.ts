@@ -72,6 +72,10 @@ CREATE TABLE usage_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT 
   prompt_tokens INTEGER, completion_tokens INTEGER, reasoning_tokens INTEGER, latency_ms INTEGER NOT NULL, error_code TEXT, created_at INTEGER NOT NULL);
 `,
   },
+  {
+    id: "002_attachment_verify_claim",
+    sql: `ALTER TABLE attachments ADD COLUMN verify_claim TEXT;`,
+  },
 ];
 
 export function migrate(db: Db): void {
