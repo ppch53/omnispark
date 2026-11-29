@@ -1,4 +1,8 @@
-import type { Attachment, Message } from "@omnispark/shared";
+import {
+  SafeHttpUrlSchema,
+  type Attachment,
+  type Message,
+} from "@omnispark/shared";
 import {
   AlertCircle,
   ChevronDown,
@@ -261,20 +265,38 @@ const MessageRow: React.FC<{
               <Globe className="h-3 w-3 text-accent" />
               <span>参考来源：</span>
             </span>
-            {message.citations.map((cit) => (
-              <a
-                key={`${cit.index}-${cit.url}`}
-                href={cit.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                title={cit.snippet || cit.title}
-                className="inline-flex max-w-[220px] items-center gap-1 truncate rounded-full border border-line bg-canvas-subtle px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-accent hover:text-accent"
-              >
-                <span className="font-mono text-[10px] text-accent">[{cit.index}]</span>
-                <span className="truncate">{cit.domain || cit.title}</span>
-                <ExternalLink className="h-2.5 w-2.5 shrink-0 opacity-60" />
-              </a>
-            ))}
+            {message.citations.map((cit) => {
+              const checkedUrl = SafeHttpUrlSchema.safeParse(cit.url);
+              if (!checkedUrl.success) {
+                return (
+                  <span
+                    key={`${cit.index}-${cit.url}`}
+                    data-testid="blocked-citation-url"
+                    title="已拦截不安全引用链接"
+                    className="inline-flex max-w-[220px] items-center gap-1 truncate rounded-full border border-line bg-canvas-subtle px-2.5 py-0.5 text-[11px] font-medium text-ink-muted"
+                  >
+                    <span className="font-mono text-[10px]">[{cit.index}]</span>
+                    <span className="truncate">{cit.domain || cit.title}</span>
+                  </span>
+                );
+              }
+              return (
+                <a
+                  key={`${cit.index}-${checkedUrl.data}`}
+                  href={checkedUrl.data}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={cit.snippet || cit.title}
+                  className="inline-flex max-w-[220px] items-center gap-1 truncate rounded-full border border-line bg-canvas-subtle px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-accent hover:text-accent"
+                >
+                  <span className="font-mono text-[10px] text-accent">
+                    [{cit.index}]
+                  </span>
+                  <span className="truncate">{cit.domain || cit.title}</span>
+                  <ExternalLink className="h-2.5 w-2.5 shrink-0 opacity-60" />
+                </a>
+              );
+            })}
           </div>
         ) : null}
 
@@ -352,7 +374,10 @@ const MessageAttachmentView: React.FC<{ attachment: Attachment }> = ({
       getActiveBackendAdapter()
         .getAttachmentReadUrl(attachment.id)
         .then((res) => {
-          if (!cancelled) setSignedUrl(res.url);
+          const checked = SafeHttpUrlSchema.safeParse(res.url);
+          if (!cancelled && checked.success) {
+            setSignedUrl(checked.data);
+          }
         })
         .catch(() => undefined);
     }

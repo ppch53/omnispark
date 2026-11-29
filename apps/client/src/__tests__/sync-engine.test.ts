@@ -7,7 +7,11 @@ import type {
   SyncPushResponse,
 } from "@omnispark/shared";
 import { describe, expect, it, vi } from "vitest";
-import { OmniSparkHttpError, SyncEngine } from "../services/index.js";
+import {
+  OmniSparkHttpError,
+  SyncEngine,
+  type SyncStateSnapshot,
+} from "../services/index.js";
 
 function makeChatConv(id: string, version: number, title = "Chat"): Conversation {
   return {
@@ -51,14 +55,23 @@ function makeMsg(id: string, convId: string, version: number, text: string): Mes
   };
 }
 
-describe("SyncEngine CONTRACT §4 state machine", () => {
-  it("triggers mode=full multi-page reset on auth:ok snapshot rollback (localEpoch mismatch or localCursor > latestCursor) and isolates stale offline queue", async () => {
+function createDeferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe("SyncEngine CONTRACT §4 state machine & GPT Blocker #2 regression suite", () => {
+  it("triggers mode=full multi-page reset on auth:ok snapshot rollback and isolates stale offline batches", async () => {
     const pullCalls: SyncPullQuery[] = [];
 
     const syncPull = vi.fn(async (q: SyncPullQuery): Promise<SyncPullResponse> => {
       pullCalls.push(q);
       if (q.mode === "full" && q.cursor === 0) {
-        // Page 1: emits an orphan message BEFORE its parent conversation arrives on Page 2!
         return {
           mode: "full",
           syncEpoch: "epoch-new-restored",
@@ -90,7 +103,6 @@ describe("SyncEngine CONTRACT §4 state machine", () => {
           preferences: null,
         };
       }
-      // Follow-up delta pull after full scan completes
       return {
         mode: "delta",
         syncEpoch: "epoch-new-restored",
@@ -119,16 +131,24 @@ describe("SyncEngine CONTRACT §4 state machine", () => {
         messagesByConversation: {},
         orphanMessages: {},
         preferences: null,
-        pendingConversations: {
-          "c-zombie": {
-            id: "c-zombie",
-            baseVersion: 88,
-            title: "Should Not Resurrect",
-            updatedAt: 1_700_000_090_000,
+        pendingBatches: [
+          {
+            idempotencyKey: "stale-batch-1",
+            syncEpoch: "epoch-old-before-rollback",
+            lastSyncedCursor: 99,
+            conversations: {
+              "c-zombie": {
+                id: "c-zombie",
+                baseVersion: 88,
+                title: "Should Not Resurrect",
+                updatedAt: 1_700_000_090_000,
+              },
+            },
+            messages: {},
+            preferences: null,
+            frozen: true,
           },
-        },
-        pendingMessages: {},
-        pendingPreferences: null,
+        ],
         isolatedStaleBatchesCount: 0,
         isSyncing: false,
       },
@@ -148,11 +168,10 @@ describe("SyncEngine CONTRACT §4 state machine", () => {
     expect(snap.localEpoch).toBe("epoch-new-restored");
     expect(snap.localCursor).toBe(25);
     expect(snap.conversations["c-stale"]).toBeUndefined();
-    expect(Object.keys(snap.pendingConversations)).toHaveLength(0);
+    expect(snap.pendingBatches).toHaveLength(0);
     expect(snap.isolatedStaleBatchesCount).toBe(1);
     expect(syncPush).not.toHaveBeenCalled();
 
-    // Orphan message from Page 1 is now attached to Parent Conversation from Page 2!
     expect(snap.conversations["c-parent-1"]?.title).toBe("Restored Parent");
     expect(snap.messagesByConversation["c-parent-1"]?.[0]?.id).toBe("m-orphan-1");
     expect(pullCalls.map((c) => `${c.mode}:${c.cursor}`)).toEqual([
@@ -160,6 +179,308 @@ describe("SyncEngine CONTRACT §4 state machine", () => {
       "full:12",
       "delta:25",
     ]);
+  });
+
+  it("restarts cleanly without deadlock when post-snapshot catch-up delta returns resetRequired: true", async () => {
+    const pullCalls: string[] = [];
+    const emittedSnapshots: SyncStateSnapshot[] = [];
+    let fullAttempt = 0;
+
+    const syncPull = vi.fn(async (q: SyncPullQuery): Promise<SyncPullResponse> => {
+      pullCalls.push(`${q.mode}:${q.syncEpoch ?? "none"}:${q.cursor}`);
+      if (q.mode === "full") {
+        fullAttempt += 1;
+        if (fullAttempt === 1) {
+          return {
+            mode: "full",
+            syncEpoch: "epoch-v1",
+            snapshotCursor: 20,
+            nextCursor: 20,
+            minValidCursor: 0,
+            resetRequired: false,
+            serverTime: 1_700_000_200_000,
+            hasMore: false,
+            conversations: [makeChatConv("c-epoch-v1", 20, "From V1")],
+            messages: [],
+            preferences: null,
+          };
+        }
+        return {
+          mode: "full",
+          syncEpoch: "epoch-v2",
+          snapshotCursor: 40,
+          nextCursor: 40,
+          minValidCursor: 30,
+          resetRequired: false,
+          serverTime: 1_700_000_300_000,
+          hasMore: false,
+          conversations: [makeChatConv("c-epoch-v2", 40, "From V2")],
+          messages: [],
+          preferences: null,
+        };
+      }
+
+      // Catch-up delta for epoch-v1 signals resetRequired -> MUST loop cleanly without self-await deadlock!
+      if (q.syncEpoch === "epoch-v1") {
+        return {
+          mode: "delta",
+          syncEpoch: "epoch-v2",
+          snapshotCursor: null,
+          nextCursor: 0,
+          minValidCursor: 30,
+          resetRequired: true,
+          serverTime: 1_700_000_250_000,
+          hasMore: false,
+          conversations: [],
+          messages: [],
+          preferences: null,
+        };
+      }
+
+      // Catch-up delta for epoch-v2 delivers a post-snapshot conversation at cursor 42
+      return {
+        mode: "delta",
+        syncEpoch: "epoch-v2",
+        snapshotCursor: null,
+        nextCursor: 42,
+        minValidCursor: 30,
+        resetRequired: false,
+        serverTime: 1_700_000_301_000,
+        hasMore: false,
+        conversations: [makeChatConv("c-post-v2", 42, "Post-Snapshot V2")],
+        messages: [],
+        preferences: null,
+      };
+    });
+
+    const engine = new SyncEngine(
+      { syncPull, syncPush: vi.fn() },
+      (snap) => emittedSnapshots.push(structuredClone(snap)),
+    );
+
+    await engine.performFullReset();
+
+    const finalSnap = engine.getSnapshot();
+    expect(finalSnap.localEpoch).toBe("epoch-v2");
+    expect(finalSnap.localCursor).toBe(42);
+    expect(finalSnap.conversations["c-epoch-v1"]).toBeUndefined();
+    expect(finalSnap.conversations["c-epoch-v2"]?.title).toBe("From V2");
+    expect(finalSnap.conversations["c-post-v2"]?.title).toBe("Post-Snapshot V2");
+
+    // Atomic publish: intermediate epoch-v1 staging data must NEVER have been emitted to UI/cache!
+    expect(
+      emittedSnapshots.some((s) => Boolean(s.conversations["c-epoch-v1"])),
+    ).toBe(false);
+    expect(pullCalls).toEqual([
+      "full:none:0",
+      "delta:epoch-v1:20",
+      "full:none:0",
+      "delta:epoch-v2:40",
+    ]);
+  });
+
+  it("ignores mid-pagination WS sync:delta frames during full reset and publishes atomically after catch-up delta", async () => {
+    const page2Deferred = createDeferred<SyncPullResponse>();
+    const emitted: SyncStateSnapshot[] = [];
+
+    const syncPull = vi.fn(async (q: SyncPullQuery): Promise<SyncPullResponse> => {
+      if (q.mode === "full" && q.cursor === 0) {
+        return {
+          mode: "full",
+          syncEpoch: "epoch-atomic",
+          snapshotCursor: 30,
+          nextCursor: 15,
+          minValidCursor: 0,
+          resetRequired: false,
+          serverTime: 1_700_000_400_000,
+          hasMore: true,
+          conversations: [makeChatConv("c-page-1", 15, "Page 1")],
+          messages: [],
+          preferences: null,
+        };
+      }
+      if (q.mode === "full" && q.cursor === 15) {
+        return page2Deferred.promise;
+      }
+      // Catch-up delta from snapshotCursor=30 delivers the write that happened mid-pagination
+      expect(q.mode).toBe("delta");
+      expect(q.cursor).toBe(30);
+      return {
+        mode: "delta",
+        syncEpoch: "epoch-atomic",
+        snapshotCursor: null,
+        nextCursor: 31,
+        minValidCursor: 0,
+        resetRequired: false,
+        serverTime: 1_700_000_400_500,
+        hasMore: false,
+        conversations: [makeChatConv("c-mid-write", 31, "Concurrent Write")],
+        messages: [],
+        preferences: null,
+      };
+    });
+
+    const engine = new SyncEngine(
+      { syncPull, syncPush: vi.fn() },
+      (s) => emitted.push(structuredClone(s)),
+    );
+
+    const resetPromise = engine.performFullReset();
+    // Wait a tick so page 1 has resolved and page 2 is in flight
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // While pagination is in progress, a WS sync:delta frame arrives
+    await engine.handleWsDelta({
+      type: "sync:delta",
+      fromCursor: 30,
+      cursor: 31,
+      conversations: [makeChatConv("c-ws-mid", 31, "Premature WS")],
+      messages: [],
+      preferences: null,
+    });
+
+    // Live state must still be clean (empty, cursor 0) — neither page 1 nor mid-scan WS leaked early!
+    expect(engine.getSnapshot().localCursor).toBe(0);
+    expect(engine.getSnapshot().conversations["c-page-1"]).toBeUndefined();
+    expect(engine.getSnapshot().conversations["c-ws-mid"]).toBeUndefined();
+
+    // Now finish page 2 -> triggers catch-up delta from snapshotCursor=30 -> atomic publish!
+    page2Deferred.resolve({
+      mode: "full",
+      syncEpoch: "epoch-atomic",
+      snapshotCursor: 30,
+      nextCursor: 30,
+      minValidCursor: 0,
+      resetRequired: false,
+      serverTime: 1_700_000_400_200,
+      hasMore: false,
+      conversations: [makeChatConv("c-page-2", 30, "Page 2")],
+      messages: [],
+      preferences: null,
+    });
+
+    await resetPromise;
+
+    const finalSnap = engine.getSnapshot();
+    expect(finalSnap.localEpoch).toBe("epoch-atomic");
+    expect(finalSnap.localCursor).toBe(31);
+    expect(finalSnap.conversations["c-page-1"]?.title).toBe("Page 1");
+    expect(finalSnap.conversations["c-page-2"]?.title).toBe("Page 2");
+    expect(finalSnap.conversations["c-mid-write"]?.title).toBe("Concurrent Write");
+    expect(finalSnap.conversations["c-ws-mid"]).toBeUndefined();
+  });
+
+  it("freezes pending batch (syncEpoch, lastSyncedCursor, idempotencyKey) across cursor advances and replays exact batch on retry", async () => {
+    const pushRequests: SyncPushRequest[] = [];
+    let failFirstPush = true;
+
+    const syncPull = vi.fn(async (q: SyncPullQuery): Promise<SyncPullResponse> => ({
+      mode: "delta",
+      syncEpoch: "epoch-1",
+      snapshotCursor: null,
+      nextCursor: Math.max(q.cursor, 26),
+      minValidCursor: 0,
+      resetRequired: false,
+      serverTime: Date.now(),
+      hasMore: false,
+      conversations: [],
+      messages: [],
+      preferences: null,
+    }));
+
+    const syncPush = vi.fn(async (req: SyncPushRequest): Promise<SyncPushResponse> => {
+      pushRequests.push(structuredClone(req));
+      if (failFirstPush) {
+        failFirstPush = false;
+        throw new Error("Simulated dropped response / network timeout");
+      }
+      return {
+        syncEpoch: "epoch-1",
+        latestCursor: 26,
+        serverTime: Date.now(),
+        acceptedConversationIds: req.conversations.map((c) => c.id),
+        acceptedMessageIds: [],
+        acceptedPreferences: false,
+        rejected: [],
+      };
+    });
+
+    const engine = new SyncEngine(
+      { syncPull, syncPush },
+      () => undefined,
+      {
+        localEpoch: "epoch-1",
+        localCursor: 10,
+        serverTimeOffsetMs: 0,
+        conversations: {},
+        messagesByConversation: {},
+        orphanMessages: {},
+        preferences: null,
+        pendingBatches: [],
+        isolatedStaleBatchesCount: 0,
+        isSyncing: false,
+      },
+    );
+
+    // 1. Stage edit #1 while localCursor === 10
+    engine.stageConversation(makeChatConv("c-old-edit", 0, "Created at Cursor 10"), {
+      id: "c-old-edit",
+      baseVersion: null,
+      createType: "chat",
+      title: "Created at Cursor 10",
+      updatedAt: 1_700_000_500_000,
+    });
+    const batch1Key = engine.getSnapshot().pendingBatches[0]!.idempotencyKey;
+    expect(engine.getSnapshot().pendingBatches[0]!.lastSyncedCursor).toBe(10);
+
+    // 2. Remote WS delta advances localCursor from 10 -> 25 BEFORE batch #1 is pushed!
+    await engine.handleWsDelta({
+      type: "sync:delta",
+      fromCursor: 10,
+      cursor: 25,
+      conversations: [makeChatConv("c-remote", 25, "Remote Update")],
+      messages: [],
+      preferences: null,
+    });
+    expect(engine.getSnapshot().localCursor).toBe(25);
+    // Batch #1 MUST remain frozen at lastSyncedCursor=10 (NOT relabeled to 25!)
+    expect(engine.getSnapshot().pendingBatches[0]!.lastSyncedCursor).toBe(10);
+    expect(engine.getSnapshot().pendingBatches[0]!.frozen).toBe(true);
+
+    // 3. Stage edit #2 at localCursor === 25 -> MUST create a separate second batch at cursor 25
+    engine.stageConversation(makeChatConv("c-new-edit", 0, "Created at Cursor 25"), {
+      id: "c-new-edit",
+      baseVersion: null,
+      createType: "chat",
+      title: "Created at Cursor 25",
+      updatedAt: 1_700_000_500_100,
+    });
+    expect(engine.getSnapshot().pendingBatches).toHaveLength(2);
+    expect(engine.getSnapshot().pendingBatches[1]!.lastSyncedCursor).toBe(25);
+    const batch2Key = engine.getSnapshot().pendingBatches[1]!.idempotencyKey;
+    expect(batch2Key).not.toBe(batch1Key);
+
+    // 4. First flush fails due to dropped response -> batch #1 stays intact at head
+    await expect(engine.flushPushQueue()).rejects.toThrow("Simulated dropped response");
+    expect(engine.getSnapshot().pendingBatches).toHaveLength(2);
+
+    // 5. Retry flush -> replays EXACT same idempotencyKey, lastSyncedCursor=10, and payload for batch #1, then sends batch #2!
+    await engine.flushPushQueue();
+    expect(engine.getSnapshot().pendingBatches).toHaveLength(0);
+    expect(pushRequests).toHaveLength(3);
+
+    // Attempt 1 (dropped) and Attempt 2 (retry) MUST be byte-for-byte identical!
+    expect(pushRequests[1]).toEqual(pushRequests[0]);
+    expect(pushRequests[1]!.idempotencyKey).toBe(batch1Key);
+    expect(pushRequests[1]!.lastSyncedCursor).toBe(10);
+    expect(pushRequests[1]!.syncEpoch).toBe("epoch-1");
+    expect(pushRequests[1]!.conversations.map((c) => c.id)).toEqual(["c-old-edit"]);
+
+    // Attempt 3 is Batch #2 pinned to cursor 25
+    expect(pushRequests[2]!.idempotencyKey).toBe(batch2Key);
+    expect(pushRequests[2]!.lastSyncedCursor).toBe(25);
+    expect(pushRequests[2]!.conversations.map((c) => c.id)).toEqual(["c-new-edit"]);
   });
 
   it("drops non-contiguous WS sync:delta (fromCursor !== localCursor) and pulls missing delta range", async () => {
@@ -188,15 +509,12 @@ describe("SyncEngine CONTRACT §4 state machine", () => {
         messagesByConversation: {},
         orphanMessages: {},
         preferences: null,
-        pendingConversations: {},
-        pendingMessages: {},
-        pendingPreferences: null,
+        pendingBatches: [],
         isolatedStaleBatchesCount: 0,
         isSyncing: false,
       },
     );
 
-    // Frame starts at fromCursor=12 while localCursor=10 -> gap detected!
     await engine.handleWsDelta({
       type: "sync:delta",
       fromCursor: 12,
@@ -218,7 +536,6 @@ describe("SyncEngine CONTRACT §4 state machine", () => {
 
     const syncPull = vi.fn(async (q: SyncPullQuery): Promise<SyncPullResponse> => {
       if (q.mode === "delta") {
-        // At the moment delta pull is invoked right after push, localCursor MUST still be 5 (NOT jumped to 9)!
         if (observedCursorDuringPushAck === -1) {
           observedCursorDuringPushAck = q.cursor;
         }
@@ -282,9 +599,7 @@ describe("SyncEngine CONTRACT §4 state machine", () => {
         messagesByConversation: {},
         orphanMessages: {},
         preferences: null,
-        pendingConversations: {},
-        pendingMessages: {},
-        pendingPreferences: null,
+        pendingBatches: [],
         isolatedStaleBatchesCount: 0,
         isSyncing: false,
       },
@@ -302,7 +617,6 @@ describe("SyncEngine CONTRACT §4 state machine", () => {
     expect(observedCursorDuringPushAck).toBe(5);
     expect(engine.getSnapshot().localCursor).toBe(9);
 
-    // Now test 409 sync_cursor_stale -> clears stale queue & runs mode=full reset!
     shouldFail409 = true;
     engine.stageConversation(makeChatConv("c-old-gc", 5, "Old"), {
       id: "c-old-gc",
@@ -313,7 +627,7 @@ describe("SyncEngine CONTRACT §4 state machine", () => {
     await engine.flushPushQueue();
 
     const snapAfter409 = engine.getSnapshot();
-    expect(Object.keys(snapAfter409.pendingConversations)).toHaveLength(0);
+    expect(snapAfter409.pendingBatches).toHaveLength(0);
     expect(snapAfter409.isolatedStaleBatchesCount).toBe(1);
     expect(snapAfter409.localCursor).toBe(20);
   });

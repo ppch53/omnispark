@@ -30,7 +30,11 @@ import {
   X,
 } from "lucide-react";
 import React, { useEffect, useState } from "react";
-import { localDirectKeyVault } from "../../lib/local-vault.js";
+import {
+  hasPersistentSecureStorage,
+  localDirectKeyVault,
+  resolveProviderUpstreamOrigin,
+} from "../../lib/local-vault.js";
 import {
   nativeBridge,
 } from "../../services/index.js";
@@ -553,12 +557,26 @@ const ProvidersManagementSection: React.FC = () => {
           ? apiKeyInput.trim()
           : undefined,
       );
-      showToast(
-        "success",
+      const expectedOrigin =
         routeMode === "direct"
-          ? "直连渠道已保存（API Key 仅保存在本机安全存储，未上传服务器）"
-          : "VPS 代理渠道已加密保存并同步",
-      );
+          ? resolveProviderUpstreamOrigin(kind, baseUrl.trim() || null)
+          : null;
+      const hadOriginInvalidation =
+        routeMode === "direct" &&
+        !apiKeyInput.trim() &&
+        Boolean(editingId) &&
+        !localDirectKeyVault.hasKey(user.id, editingId!, expectedOrigin);
+
+      if (!hadOriginInvalidation) {
+        showToast(
+          "success",
+          routeMode === "direct"
+            ? hasPersistentSecureStorage()
+              ? "直连渠道已保存（API Key 已绑定上游域名并存入 OS 安全存储，未上传服务器）"
+              : "直连渠道已保存（未接入 OS 钥匙串，API Key 仅内存暂存且已绑定上游域名，不写入 localStorage）"
+            : "VPS 代理渠道已加密保存并同步",
+        );
+      }
       resetForm();
     } catch (err) {
       showToast("error", err instanceof Error ? err.message : "保存渠道失败");
@@ -620,9 +638,13 @@ const ProvidersManagementSection: React.FC = () => {
           </div>
         ) : (
           ownProviders.map((prov) => {
+            const expectedOrigin =
+              prov.routeMode === "direct"
+                ? resolveProviderUpstreamOrigin(prov.kind, prov.baseUrl)
+                : null;
             const localHint =
               prov.routeMode === "direct"
-                ? localDirectKeyVault.getKeyHint(user.id, prov.id)
+                ? localDirectKeyVault.getKeyHint(user.id, prov.id, expectedOrigin)
                 : null;
 
             return (
@@ -646,7 +668,9 @@ const ProvidersManagementSection: React.FC = () => {
                     >
                       {prov.routeMode === "vps_proxy"
                         ? "VPS 加密代理"
-                        : "本机直连 (Key 不上云)"}
+                        : hasPersistentSecureStorage()
+                          ? "本机直连 (OS 钥匙串)"
+                          : "本机直连 (仅内存暂存)"}
                     </span>
                     {prov.sharedWithMembers ? (
                       <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">

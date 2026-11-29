@@ -31,6 +31,7 @@ import {
   generatePkcePair,
   legAOAuthVault,
   localDirectKeyVault,
+  resolveProviderUpstreamOrigin,
   sessionStorageVault,
 } from "../lib/local-vault.js";
 import {
@@ -160,6 +161,7 @@ let activeWsHandle: RealtimeConnectionHandle | null = null;
 let intentUnlisten: (() => void) | null = null;
 let macPermUnlisten: (() => void) | null = null;
 let currentAdapter: OmniSparkBackendAdapter = backendAdapter;
+let sessionGeneration = 0;
 
 const DEFAULT_CAPABILITIES: PlatformCapabilities = {
   platform: "web",
@@ -172,7 +174,11 @@ const DEFAULT_CAPABILITIES: PlatformCapabilities = {
   osVersion: "Web",
 };
 
-export const useAppStore = create<AppStoreState>((set, get) => ({
+export const useAppStore = create<AppStoreState>((set, get) => {
+  const isSessionCurrent = (expectedGen: number, expectedUserId: string): boolean =>
+    expectedGen === sessionGeneration && get().user?.id === expectedUserId;
+
+  return {
   booted: false,
   authLoading: true,
   user: null,
@@ -218,10 +224,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       currentAdapter = customAdapter;
     }
 
+    const bootGen = ++sessionGeneration;
+    get().streamingAbort?.abort();
+    activeWsHandle?.disconnect();
+    activeWsHandle = null;
+    activeSyncEngine?.dispose();
+    activeSyncEngine = null;
+
     const [capabilities, launchCtx] = await Promise.all([
       nativeBridge.getPlatformCapabilities(),
       nativeBridge.getLaunchContext(),
     ]);
+    if (sessionGeneration !== bootGen) return;
 
     let macPermissions: MacPermissions = { accessibility: "granted" };
     if (capabilities.supportsAccessibilityPermission) {
@@ -231,6 +245,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         macPermissions = { accessibility: "denied" };
       }
     }
+    if (sessionGeneration !== bootGen) return;
 
     applyWindowTransparencyClass(launchCtx.mode);
 
@@ -272,6 +287,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             get().showToast("error", "OAuth 回调安全校验未通过（State 不匹配或已超时）");
             continue;
           }
+          const oauthGen = sessionGeneration;
           try {
             const res = await currentAdapter.exchangeAppOAuth({
               code: intent.payload.code,
@@ -279,12 +295,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
               deviceName: `${matchedLegA.platform.toUpperCase()} App`,
               platform: matchedLegA.platform,
             });
+            if (sessionGeneration !== oauthGen) continue;
             await get().completeAuthenticatedSession(res.user, res.deviceId);
           } catch (err) {
-            get().showToast(
-              "error",
-              err instanceof Error ? err.message : "OAuth 令牌兑换失败",
-            );
+            if (sessionGeneration === oauthGen) {
+              get().showToast(
+                "error",
+                err instanceof Error ? err.message : "OAuth 令牌兑换失败",
+              );
+            }
           }
         }
       }
@@ -301,13 +320,41 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     try {
       const me = await currentAdapter.getMe();
+      if (sessionGeneration !== bootGen) return;
       if (me) {
         await get().completeAuthenticatedSession(me.user, me.deviceId);
       } else {
-        set({ authLoading: false, booted: true });
+        set({
+          user: null,
+          deviceId: null,
+          wsStatus: "disconnected",
+          providers: [],
+          selectedProviderId: null,
+          selectedModelId: null,
+          activeConversationId: null,
+          composerQuote: null,
+          composerAttachments: [],
+          streamingAbort: null,
+          streamingConversationId: null,
+          sync: createInitialSyncSnapshot(),
+          authLoading: false,
+          booted: true,
+        });
       }
     } catch {
-      set({ authLoading: false, booted: true });
+      if (sessionGeneration !== bootGen) return;
+      set({
+        user: null,
+        deviceId: null,
+        wsStatus: "disconnected",
+        providers: [],
+        selectedProviderId: null,
+        selectedModelId: null,
+        activeConversationId: null,
+        sync: createInitialSyncSnapshot(),
+        authLoading: false,
+        booted: true,
+      });
     }
 
     // Auto-seed sample payload when opened directly via ?view=process_text_sheet in browser preview
@@ -320,15 +367,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   async completeAuthenticatedSession(user, deviceId) {
-    // Tear down any previous sync/WS handles cleanly
+    // Advance session generation and immediately dispose previous stream/WS/SyncEngine (GPT Blocker #1)
+    const myGen = ++sessionGeneration;
+    get().streamingAbort?.abort();
     activeWsHandle?.disconnect();
     activeWsHandle = null;
+    activeSyncEngine?.dispose();
+    activeSyncEngine = null;
 
-    const cachedSnapshot = sessionStorageVault.getSyncSnapshot<SyncStateSnapshot>();
+    // Strictly hydrate ONLY this authenticated userId's isolated snapshot (never cross-account cache)
+    const cachedSnapshot = sessionStorageVault.getSyncSnapshot<SyncStateSnapshot>(user.id);
     const engine = new SyncEngine(
       currentAdapter,
       (snap) => {
-        sessionStorageVault.setSyncSnapshot(snap);
+        if (!isSessionCurrent(myGen, user.id) || engine.isDisposed()) return;
+        sessionStorageVault.setSyncSnapshot(user.id, snap);
         if (snap.preferences?.theme) {
           applyDocumentTheme(snap.preferences.theme);
         }
@@ -350,18 +403,38 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     );
     activeSyncEngine = engine;
 
+    const initialSnap = engine.getSnapshot();
+    const initialFirstChat = Object.values(initialSnap.conversations)
+      .filter((c) => c.type === "chat" && c.deletedAt === null)
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)[0];
+    if (initialSnap.preferences?.theme) {
+      applyDocumentTheme(initialSnap.preferences.theme);
+    }
+
+    // Atomically reset all UI state to this user's isolated snapshot (zero carryover from prior account)
     set({
       user,
       deviceId,
+      wsStatus: "disconnected",
       authLoading: false,
       booted: true,
-      sync: engine.getSnapshot(),
+      providers: [],
+      selectedProviderId: null,
+      selectedModelId: null,
+      activeConversationId: initialFirstChat?.id ?? null,
+      composerQuote: null,
+      composerAttachments: [],
+      streamingAbort: null,
+      streamingConversationId: null,
+      sync: initialSnap,
     });
 
     await get().refreshProviders();
+    if (!isSessionCurrent(myGen, user.id) || engine.isDisposed()) return;
 
-    activeWsHandle = currentAdapter.connectRealtime({
+    const wsHandle = currentAdapter.connectRealtime({
       onStatusChange: (status) => {
+        if (!isSessionCurrent(myGen, user.id) || engine.isDisposed()) return;
         set({ wsStatus: status });
         if (status === "revoked") {
           void get().logoutAndPurge();
@@ -369,11 +442,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         }
       },
       onFrame: (frame) => {
+        if (!isSessionCurrent(myGen, user.id) || engine.isDisposed()) return;
         if (frame.type === "auth:ok") {
           void engine.handleAuthOk(frame);
         } else if (frame.type === "sync:delta") {
           void engine.handleWsDelta(frame).then(() => {
-            activeWsHandle?.sendAck(engine.getSnapshot().localCursor);
+            if (!isSessionCurrent(myGen, user.id) || engine.isDisposed()) return;
+            wsHandle.sendAck(engine.getSnapshot().localCursor);
           });
         } else if (frame.type === "sync:hint") {
           void engine.handleWsHint();
@@ -382,6 +457,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         }
       },
     });
+
+    if (!isSessionCurrent(myGen, user.id) || engine.isDisposed()) {
+      wsHandle.disconnect();
+      return;
+    }
+    activeWsHandle = wsHandle;
   },
 
   async startOAuthLogin(provider, inviteCode) {
@@ -389,6 +470,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const cleanInvite = inviteCode?.trim() || undefined;
 
     if (currentAdapter.isMock) {
+      const loginGen = sessionGeneration;
       try {
         currentAdapter.buildOAuthStartUrl(provider, {
           platform: capabilities.platform,
@@ -397,6 +479,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           ...(cleanInvite ? { inviteCode: cleanInvite } : {}),
         });
         const me = await currentAdapter.getMe();
+        if (sessionGeneration !== loginGen) return;
         if (me) {
           await get().completeAuthenticatedSession(me.user, me.deviceId);
           get().showToast("success", `已通过 ${provider === "github" ? "GitHub" : "Google"} 登录`);
@@ -446,27 +529,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   async loginWithAccessKey(accessKey, deviceName) {
     const { capabilities } = get();
+    const loginGen = sessionGeneration;
     const res = await currentAdapter.loginWithAccessKey({
       accessKey: accessKey.trim(),
       deviceName: deviceName.trim() || `${capabilities.platform.toUpperCase()} Client`,
       platform: capabilities.platform,
     });
+    if (sessionGeneration !== loginGen) return;
     await get().completeAuthenticatedSession(res.user, res.deviceId);
   },
 
   async logoutAndPurge() {
+    const logoutGen = ++sessionGeneration;
     get().streamingAbort?.abort();
     activeWsHandle?.disconnect();
     activeWsHandle = null;
+    activeSyncEngine?.dispose();
     activeSyncEngine = null;
 
-    try {
-      await currentAdapter.logout();
-    } catch {
-      // Ensure local wipe always succeeds even offline
-    }
-    sessionStorageVault.purgeAllSessionData();
-
+    // Immediately clear UI state before async network logout so stale responses cannot re-populate UI
     set({
       user: null,
       deviceId: null,
@@ -482,17 +563,34 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       settingsOpen: false,
       sync: createInitialSyncSnapshot(),
     });
+
+    try {
+      await currentAdapter.logout();
+    } catch {
+      // Ensure local wipe always succeeds even offline
+    }
+    if (sessionGeneration === logoutGen) {
+      sessionStorageVault.purgeAllSessionData();
+    }
   },
 
   async switchMockAccountRole(role) {
     if (!currentAdapter.isMock) return;
+    sessionGeneration += 1;
     get().streamingAbort?.abort();
     activeWsHandle?.disconnect();
     activeWsHandle = null;
+    activeSyncEngine?.dispose();
     activeSyncEngine = null;
     sessionStorageVault.purgeAllSessionData();
 
     set({
+      user: null,
+      deviceId: null,
+      wsStatus: "disconnected",
+      providers: [],
+      selectedProviderId: null,
+      selectedModelId: null,
       activeConversationId: null,
       composerQuote: null,
       composerAttachments: [],
@@ -570,29 +668,31 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   async renameConversation(conversationId, title) {
-    if (!activeSyncEngine) return;
+    const myEngine = activeSyncEngine;
+    if (!myEngine || myEngine.isDisposed()) return;
     const trimmed = title.trim().slice(0, 200);
     if (!trimmed) return;
-    const existing = activeSyncEngine.getSnapshot().conversations[conversationId];
+    const existing = myEngine.getSnapshot().conversations[conversationId];
     if (!existing) return;
-    const now = activeSyncEngine.getCalibratedServerNow();
+    const now = myEngine.getCalibratedServerNow();
     const updated: Conversation = { ...existing, title: trimmed, updatedAt: now };
-    activeSyncEngine.stageConversation(updated, {
+    myEngine.stageConversation(updated, {
       id: existing.id,
       baseVersion: existing.version,
       title: trimmed,
       updatedAt: now,
     });
-    await activeSyncEngine.flushPushQueue();
+    await myEngine.flushPushQueue();
   },
 
   async togglePinConversation(conversationId) {
-    if (!activeSyncEngine) return;
-    const existing = activeSyncEngine.getSnapshot().conversations[conversationId];
+    const myEngine = activeSyncEngine;
+    if (!myEngine || myEngine.isDisposed()) return;
+    const existing = myEngine.getSnapshot().conversations[conversationId];
     if (!existing) return;
-    const now = activeSyncEngine.getCalibratedServerNow();
+    const now = myEngine.getCalibratedServerNow();
     const nextPinned = !existing.pinned;
-    activeSyncEngine.stageConversation(
+    myEngine.stageConversation(
       { ...existing, pinned: nextPinned, updatedAt: now },
       {
         id: existing.id,
@@ -601,15 +701,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         updatedAt: now,
       },
     );
-    await activeSyncEngine.flushPushQueue();
+    await myEngine.flushPushQueue();
   },
 
   async deleteConversation(conversationId) {
-    if (!activeSyncEngine) return;
-    const existing = activeSyncEngine.getSnapshot().conversations[conversationId];
+    const myEngine = activeSyncEngine;
+    if (!myEngine || myEngine.isDisposed()) return;
+    const existing = myEngine.getSnapshot().conversations[conversationId];
     if (!existing) return;
-    const now = activeSyncEngine.getCalibratedServerNow();
-    activeSyncEngine.stageConversation(
+    const now = myEngine.getCalibratedServerNow();
+    myEngine.stageConversation(
       { ...existing, deletedAt: now, updatedAt: now },
       {
         id: existing.id,
@@ -621,7 +722,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (get().activeConversationId === conversationId) {
       set({ activeConversationId: null });
     }
-    await activeSyncEngine.flushPushQueue();
+    await myEngine.flushPushQueue();
   },
 
   setSelectedProviderModel(providerId, modelId) {
@@ -641,6 +742,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   async uploadComposerFile(file) {
+    const myGen = sessionGeneration;
+    const myUserId = get().user?.id;
+    if (!myUserId) return;
+
     const check = resolveAllowedAttachmentFile(file);
     if (!check.ok) {
       get().showToast("error", check.error);
@@ -661,6 +766,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         : null;
 
     const updateChip = (patch: Partial<UploadingAttachmentChip>) => {
+      if (!isSessionCurrent(myGen, myUserId)) return;
       set((state) => ({
         composerAttachments: state.composerAttachments.map((c) =>
           c.tempId === tempId ? { ...c, ...patch } : c,
@@ -692,6 +798,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
       if (kind === "image") {
         const compressed = await maybeCompressImage(file);
+        if (!isSessionCurrent(myGen, myUserId)) return;
         uploadBlob = compressed.blob;
         finalMime = compressed.mimeType;
         width = compressed.width;
@@ -700,6 +807,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
       updateChip({ stage: "presigning", sizeBytes: uploadBlob.size });
       const sha256 = await computeSha256Hex(uploadBlob);
+      if (!isSessionCurrent(myGen, myUserId)) return;
 
       const presigned = await currentAdapter.presignAttachment({
         kind,
@@ -708,6 +816,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         sizeBytes: uploadBlob.size,
         sha256,
       });
+      if (!isSessionCurrent(myGen, myUserId)) return;
 
       updateChip({ stage: "uploading" });
       await currentAdapter.uploadStagingBytes(
@@ -715,6 +824,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         uploadBlob,
         presigned.requiredHeaders,
       );
+      if (!isSessionCurrent(myGen, myUserId)) return;
 
       updateChip({ stage: "verifying" });
       const completed = await currentAdapter.completeAttachment(
@@ -725,6 +835,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           ...(height ? { height } : {}),
         },
       );
+      if (!isSessionCurrent(myGen, myUserId)) return;
 
       updateChip({
         stage: "ready",
@@ -745,10 +856,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   async sendRichMessage({ richDoc, overrideConversationId, overrideQuote }) {
-    if (!activeSyncEngine) return;
+    const myEngine = activeSyncEngine;
+    if (!myEngine || myEngine.isDisposed()) return;
     const state = get();
     const { user, providers } = state;
     if (!user) return;
+    const myGen = sessionGeneration;
+    const myUserId = user.id;
 
     // 1. Validate & normalize RichDocJson strictly via @omnispark/shared
     const normalizedDoc = RichDocJsonSchema.parse(richDoc);
@@ -775,10 +889,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
 
     const quote = overrideQuote !== undefined ? overrideQuote : state.composerQuote;
-    const now = activeSyncEngine.getCalibratedServerNow();
+    const now = myEngine.getCalibratedServerNow();
 
     let convId = overrideConversationId ?? state.activeConversationId;
-    let existingConv = convId ? activeSyncEngine.getSnapshot().conversations[convId] : undefined;
+    let existingConv = convId ? myEngine.getSnapshot().conversations[convId] : undefined;
 
     if (!existingConv) {
       convId = `conv-${crypto.randomUUID().slice(0, 12)}`;
@@ -803,7 +917,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         deletedAt: null,
         purgedAt: null,
       };
-      activeSyncEngine.stageConversation(newConv, {
+      myEngine.stageConversation(newConv, {
         id: newConv.id,
         baseVersion: null,
         createType: "chat",
@@ -857,7 +971,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       deletedAt: null,
     };
 
-    activeSyncEngine.stageMessage(userMessage, {
+    myEngine.stageMessage(userMessage, {
       id: userMsgId,
       conversationId: convId!,
       baseVersion: null,
@@ -872,7 +986,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     });
 
     // CONTRACT §1.2: Sync `status: 'streaming'` placeholder first!
-    activeSyncEngine.stageMessage(assistantPlaceholder, {
+    myEngine.stageMessage(assistantPlaceholder, {
       id: assistantMsgId,
       conversationId: convId!,
       baseVersion: null,
@@ -885,7 +999,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       attachmentIds: [],
     });
 
-    sessionStorageVault.setDraft(convId!, "");
+    sessionStorageVault.setDraft(myUserId, convId!, "");
     const abortController = new AbortController();
     set({
       activeConversationId: convId!,
@@ -895,12 +1009,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       streamingConversationId: convId!,
     });
 
-    await activeSyncEngine.flushPushQueue().catch(() => undefined);
+    await myEngine.flushPushQueue().catch(() => undefined);
+    if (!isSessionCurrent(myGen, myUserId) || myEngine.isDisposed()) return;
 
     // 2. Optional Single-Step Web Search (`POST /api/search`)
     let searchCitations: WebCitation[] = [];
     let searchContextBlock = "";
-    const prefs = activeSyncEngine.getSnapshot().preferences;
+    const prefs = myEngine.getSnapshot().preferences;
     const searchMode = prefs?.webSearchMode ?? "auto";
     const useNativeSearch =
       state.webSearchEnabled &&
@@ -917,9 +1032,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           timeRange: null,
           mode: searchMode === "external" ? "external" : searchMode === "searxng" ? "searxng" : "auto",
         });
+        if (!isSessionCurrent(myGen, myUserId) || myEngine.isDisposed()) return;
         searchCitations = searchRes.citations;
         searchContextBlock = `\n\n${searchRes.contextMarkdown}`;
       } catch (err) {
+        if (!isSessionCurrent(myGen, myUserId) || myEngine.isDisposed()) return;
         get().showToast(
           "info",
           err instanceof Error ? `联网检索降级跳过：${err.message}` : "联网检索暂不可用，已直接回答",
@@ -929,7 +1046,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     // 3. Build conversation history context (including extracted document text & quotes)
     const historyMsgs = (
-      activeSyncEngine.getSnapshot().messagesByConversation[convId!] ?? []
+      myEngine.getSnapshot().messagesByConversation[convId!] ?? []
     ).filter((m) => m.id !== assistantMsgId && m.deletedAt === null);
 
     const proxyMessages = historyMsgs.map((m) => {
@@ -950,9 +1067,17 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       };
     });
 
-    const localKey =
+    const expectedOrigin =
       !provider.isShared && provider.routeMode === "direct"
-        ? localDirectKeyVault.getKey(user.id, provider.id)
+        ? resolveProviderUpstreamOrigin(provider.kind, provider.baseUrl)
+        : null;
+    const localCredential =
+      !provider.isShared && provider.routeMode === "direct"
+        ? localDirectKeyVault.getCredentialForOrigin(
+            myUserId,
+            provider.id,
+            expectedOrigin,
+          )
         : null;
 
     let accText = "";
@@ -962,8 +1087,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     let finalError: string | null = null;
 
     const updateLocalAssistantPreview = () => {
+      if (!isSessionCurrent(myGen, myUserId) || myEngine.isDisposed()) return;
       const latestSynced = (
-        activeSyncEngine?.getSnapshot().messagesByConversation[convId!] ?? []
+        myEngine.getSnapshot().messagesByConversation[convId!] ?? []
       ).find((m) => m.id === assistantMsgId);
       const updatedMsg: Message = {
         ...(latestSynced ?? assistantPlaceholder),
@@ -1009,10 +1135,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           assistantMessageId: assistantMsgId,
         },
         abortController.signal,
-        localKey,
+        localCredential,
       );
 
       for await (const ev of stream) {
+        if (!isSessionCurrent(myGen, myUserId) || myEngine.isDisposed()) {
+          abortController.abort();
+          return;
+        }
         if (ev.type === "delta") {
           accText += ev.text;
           updateLocalAssistantPreview();
@@ -1038,18 +1168,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         finalError = err instanceof Error ? err.message : "流式生成异常";
       }
     } finally {
-      set({ streamingAbort: null, streamingConversationId: null });
+      if (isSessionCurrent(myGen, myUserId) && get().streamingAbort === abortController) {
+        set({ streamingAbort: null, streamingConversationId: null });
+      }
     }
+
+    if (!isSessionCurrent(myGen, myUserId) || myEngine.isDisposed()) return;
 
     // 4. Sync final assistant state (`done` or `error`) to server!
     const currentSyncedMsg = (
-      activeSyncEngine.getSnapshot().messagesByConversation[convId!] ?? []
+      myEngine.getSnapshot().messagesByConversation[convId!] ?? []
     ).find((m) => m.id === assistantMsgId);
     const baseVer =
       currentSyncedMsg && currentSyncedMsg.version > 0
         ? currentSyncedMsg.version
         : null;
-    const finishTime = activeSyncEngine.getCalibratedServerNow();
+    const finishTime = myEngine.getCalibratedServerNow();
 
     const finalAssistantMsg: Message = {
       ...(currentSyncedMsg ?? assistantPlaceholder),
@@ -1061,7 +1195,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       updatedAt: finishTime,
     };
 
-    activeSyncEngine.stageMessage(finalAssistantMsg, {
+    myEngine.stageMessage(finalAssistantMsg, {
       id: assistantMsgId,
       conversationId: convId!,
       baseVersion: baseVer,
@@ -1076,7 +1210,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       createdAt: assistantPlaceholder.createdAt,
       updatedAt: finishTime,
     });
-    await activeSyncEngine.flushPushQueue().catch(() => undefined);
+    await myEngine.flushPushQueue().catch(() => undefined);
   },
 
   stopActiveStream() {
@@ -1092,10 +1226,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     existingConversationId,
     onChunk,
   }) {
-    if (!activeSyncEngine) return null;
+    const myEngine = activeSyncEngine;
+    if (!myEngine || myEngine.isDisposed()) return null;
     const state = get();
     const { user, providers } = state;
     if (!user) return null;
+    const myGen = sessionGeneration;
+    const myUserId = user.id;
 
     state.streamingAbort?.abort();
 
@@ -1118,9 +1255,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return null;
     }
 
-    const now = activeSyncEngine.getCalibratedServerNow();
+    const now = myEngine.getCalibratedServerNow();
     const convId = existingConversationId ?? `sel-${crypto.randomUUID().slice(0, 12)}`;
-    const existingConv = activeSyncEngine.getSnapshot().conversations[convId];
+    const existingConv = myEngine.getSnapshot().conversations[convId];
 
     if (!existingConv) {
       const title = `${preset.label}：${text.replace(/\s+/g, " ").slice(0, 42)}`;
@@ -1142,7 +1279,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         deletedAt: null,
         purgedAt: null,
       };
-      activeSyncEngine.stageConversation(selConv, {
+      myEngine.stageConversation(selConv, {
         id: convId,
         baseVersion: null,
         createType: "selection",
@@ -1159,7 +1296,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const userMsgId = `msg-su-${crypto.randomUUID().slice(0, 10)}`;
     const asstMsgId = `msg-sa-${crypto.randomUUID().slice(0, 10)}`;
 
-    activeSyncEngine.stageMessage(
+    myEngine.stageMessage(
       {
         id: userMsgId,
         conversationId: convId,
@@ -1194,9 +1331,17 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const abortController = new AbortController();
     set({ streamingAbort: abortController, streamingConversationId: convId });
 
-    const localKey =
+    const expectedOrigin =
       !provider.isShared && provider.routeMode === "direct"
-        ? localDirectKeyVault.getKey(user.id, provider.id)
+        ? resolveProviderUpstreamOrigin(provider.kind, provider.baseUrl)
+        : null;
+    const localCredential =
+      !provider.isShared && provider.routeMode === "direct"
+        ? localDirectKeyVault.getCredentialForOrigin(
+            myUserId,
+            provider.id,
+            expectedOrigin,
+          )
         : null;
 
     let reply = "";
@@ -1215,13 +1360,17 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           assistantMessageId: asstMsgId,
         },
         abortController.signal,
-        localKey,
+        localCredential,
       );
 
       for await (const ev of stream) {
+        if (!isSessionCurrent(myGen, myUserId) || myEngine.isDisposed()) {
+          abortController.abort();
+          return null;
+        }
         if (ev.type === "delta") {
           reply += ev.text;
-          activeSyncEngine.stageMessage(
+          myEngine.stageMessage(
             {
               id: asstMsgId,
               conversationId: convId,
@@ -1257,55 +1406,94 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         }
       }
     } finally {
-      set({ streamingAbort: null, streamingConversationId: null });
+      if (isSessionCurrent(myGen, myUserId) && get().streamingAbort === abortController) {
+        set({ streamingAbort: null, streamingConversationId: null });
+      }
+    }
+
+    if (!isSessionCurrent(myGen, myUserId) || myEngine.isDisposed()) {
+      return null;
     }
 
     if (abortController.signal.aborted && !reply) {
       return null;
     }
 
-    await activeSyncEngine.flushPushQueue().catch(() => undefined);
+    await myEngine.flushPushQueue().catch(() => undefined);
     return { conversationId: convId, replyMarkdown: reply };
   },
 
   /**
-   * CONTRACT §4.2 & §7: Strict promotion order!
-   * 1. Call `POST /api/selections/:id/promote` and await 200 OK;
-   * 2. Update local conversation state immediately to `type: 'chat'`, `expiresAt: null`;
-   * 3. If triggered from floating selection window (`selection_panel` / `process_text_sheet`),
-   *    invoke `promote_selection_to_main_window({ payload: { conversationId } })` AFTER 200 OK!
+   * CONTRACT §4.2 & §7 + GPT Blockers #1 & #5: Strict promotion order & session verification!
+   * 1. Capture session generation & userId; call `POST /api/selections/:id/promote` and await 200 OK;
+   * 2. Re-verify the session generation & authenticated user are unchanged (abort with ZERO IPC if switched/logged out);
+   * 3. Verify response explicitly confirms the target conversation is promoted (`id === conversationId`, `type === 'chat'`, `expiresAt === null`, not deleted/purged);
+   * 4. Update local conversation state and ONLY THEN invoke `promote_selection_to_main_window`.
    */
   async promoteSelectionConversation(conversationId, opts) {
+    const myGen = sessionGeneration;
+    const myUserId = get().user?.id;
+    const myEngine = activeSyncEngine;
+    if (!myUserId) return null;
+
     try {
       const res = await currentAdapter.promoteSelection(conversationId);
-      activeSyncEngine?.applyPromotedConversation(res.conversation);
+      if (!isSessionCurrent(myGen, myUserId)) {
+        return null;
+      }
+
+      const conv = res.conversation;
+      if (
+        conv.id !== conversationId ||
+        conv.type !== "chat" ||
+        conv.expiresAt !== null ||
+        conv.deletedAt !== null ||
+        conv.purgedAt !== null
+      ) {
+        throw new Error("服务端未确认该划词会话已转为正式对话");
+      }
+
+      if (myEngine && !myEngine.isDisposed()) {
+        myEngine.applyPromotedConversation(conv);
+      }
 
       if (opts?.fromFloatingSelectionWindow) {
         await nativeBridge.promoteSelectionToMainWindow({
-          conversationId: res.conversation.id,
+          conversationId: conv.id,
           focusMessageId: null,
         });
+        if (!isSessionCurrent(myGen, myUserId)) {
+          return null;
+        }
       }
 
       applyWindowTransparencyClass("main");
       set({
         launchMode: "main",
         sidebarTab: "chat",
-        activeConversationId: res.conversation.id,
+        activeConversationId: conv.id,
       });
       get().showToast("success", "已升级为永久正式对话，可随时跨端继续深入探讨");
-      return res.conversation;
+      return conv;
     } catch (err) {
-      get().showToast(
-        "error",
-        err instanceof Error ? err.message : "划词转正失败",
-      );
+      if (isSessionCurrent(myGen, myUserId)) {
+        get().showToast(
+          "error",
+          err instanceof Error ? err.message : "划词转正失败",
+        );
+      }
       return null;
     }
   },
 
   async refreshProviders() {
+    const myGen = sessionGeneration;
+    const myUserId = get().user?.id;
+    if (!myUserId) return;
+
     const res = await currentAdapter.listProviders();
+    if (!isSessionCurrent(myGen, myUserId)) return;
+
     const prefs = get().sync.preferences;
     set((prev) => {
       const list = res.providers;
@@ -1326,8 +1514,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   async saveOwnProvider(req, localDirectApiKey) {
-    const user = get().user;
-    if (!user) return;
+    const myGen = sessionGeneration;
+    const myUserId = get().user?.id;
+    if (!myUserId) return;
 
     // CONTRACT §1.2 & §3.1: Strip `apiKey` completely when `routeMode === 'direct'`!
     const sanitizedReq: UpsertProviderRequest =
@@ -1345,25 +1534,60 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         : req;
 
     const saved = await currentAdapter.upsertProvider(sanitizedReq);
-    if (saved.routeMode === "direct" && localDirectApiKey !== undefined) {
-      localDirectKeyVault.setKey(user.id, saved.id, localDirectApiKey);
+    if (!isSessionCurrent(myGen, myUserId)) return;
+
+    if (saved.routeMode === "direct") {
+      const confirmedOrigin = resolveProviderUpstreamOrigin(
+        saved.kind,
+        saved.baseUrl,
+      );
+      if (localDirectApiKey !== undefined) {
+        if (localDirectApiKey.trim().length > 0 && confirmedOrigin) {
+          localDirectKeyVault.setKey(
+            myUserId,
+            saved.id,
+            localDirectApiKey,
+            confirmedOrigin,
+          );
+        } else {
+          localDirectKeyVault.removeKey(myUserId, saved.id);
+        }
+      } else {
+        const invalidated = localDirectKeyVault.invalidateIfOriginChanged(
+          myUserId,
+          saved.id,
+          confirmedOrigin,
+        );
+        if (invalidated) {
+          get().showToast(
+            "info",
+            "直连上游地址已变更，原绑定的本机 API Key 已自动作废，请重新录入确认",
+          );
+        }
+      }
+    } else {
+      localDirectKeyVault.removeKey(myUserId, saved.id);
     }
     await get().refreshProviders();
   },
 
   async removeOwnProvider(providerId) {
-    const user = get().user;
+    const myGen = sessionGeneration;
+    const myUserId = get().user?.id;
     await currentAdapter.deleteProvider(providerId);
-    if (user) {
-      localDirectKeyVault.removeKey(user.id, providerId);
+    if (myUserId) {
+      localDirectKeyVault.removeKey(myUserId, providerId);
     }
-    await get().refreshProviders();
+    if (myUserId && isSessionCurrent(myGen, myUserId)) {
+      await get().refreshProviders();
+    }
   },
 
   async updatePreferences(patch) {
-    if (!activeSyncEngine) return;
-    const now = activeSyncEngine.getCalibratedServerNow();
-    const cur = activeSyncEngine.getSnapshot().preferences ?? {
+    const myEngine = activeSyncEngine;
+    if (!myEngine || myEngine.isDisposed()) return;
+    const now = myEngine.getCalibratedServerNow();
+    const cur = myEngine.getSnapshot().preferences ?? {
       theme: "system",
       defaultChatProviderId: null,
       defaultChatModelId: null,
@@ -1387,14 +1611,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       applyDocumentTheme(patch.theme);
     }
 
-    activeSyncEngine.stagePreferences(nextPrefs, {
+    myEngine.stagePreferences(nextPrefs, {
       baseVersion: cur.version > 0 ? cur.version : null,
       ...patch,
       updatedAt: now,
     });
-    await activeSyncEngine.flushPushQueue();
+    await myEngine.flushPushQueue();
   },
-}));
+  };
+});
 
 export function applyDocumentTheme(theme: "system" | "light" | "dark"): void {
   if (typeof document === "undefined") return;

@@ -1,90 +1,91 @@
 import {
   NormalizedSseEventSchema,
   SSE_STREAM_LIMITS,
+  WebCitationSchema,
   type NormalizedSseEvent,
   type OwnProviderView,
   type ProxyChatRequest,
 } from "@omnispark/shared";
+import {
+  defaultDirectBaseUrl,
+  resolveProviderUpstreamOrigin,
+  type BoundDirectCredential,
+} from "../lib/local-vault.js";
 
 /**
- * Parses a server-normalized SSE ReadableStream (`data: <json>\n\n` + `: ping\n\n` comments),
- * enforcing SSE_STREAM_LIMITS (`MAX_EVENT_BYTES`, `MAX_TOTAL_BYTES`), supporting late `citation`
- * events prior to `done`, and honoring `AbortSignal`.
+ * Parses a POST `ReadableStream<Uint8Array>` emitting OmniSpark normalized SSE (`data: <json>\n\n`).
+ * - Ignores `: ping` keepalive comments (CONTRACT §5.1);
+ * - Enforces `SSE_STREAM_LIMITS` (per-event & cumulative byte budgets) client-side as defense-in-depth;
+ * - Handles late-arriving citations emitted after text deltas;
+ * - Gracefully terminates on `AbortSignal`.
  */
 export async function* parseNormalizedSseStream(
   body: ReadableStream<Uint8Array>,
-  signal: AbortSignal,
+  signal?: AbortSignal,
 ): AsyncGenerator<NormalizedSseEvent, void, unknown> {
   const reader = body.getReader();
-  const decoder = new TextDecoder("utf-8");
+  const decoder = new TextDecoder();
   let buffer = "";
   let totalBytes = 0;
-  let terminated = false;
-
-  const onAbort = () => {
-    reader.cancel().catch(() => undefined);
-  };
-  signal.addEventListener("abort", onAbort, { once: true });
 
   try {
-    while (!terminated) {
-      if (signal.aborted) {
-        yield {
-          type: "done",
-          finishReason: "aborted",
-        };
+    while (true) {
+      if (signal?.aborted) {
+        yield { type: "done", finishReason: "aborted" };
         return;
       }
-
       const { value, done } = await reader.read();
       if (done) break;
-      if (!value) continue;
 
       totalBytes += value.byteLength;
       if (totalBytes > SSE_STREAM_LIMITS.MAX_TOTAL_BYTES) {
         yield {
           type: "error",
           code: "stream_budget_exceeded",
-          message: "Upstream stream size limit exceeded",
+          message: "SSE stream exceeded cumulative size budget",
           retryable: false,
         };
         return;
       }
 
-      buffer += decoder.decode(value, { stream: true });
-      if (buffer.length > SSE_STREAM_LIMITS.MAX_EVENT_BYTES * 2) {
-        yield {
-          type: "error",
-          code: "stream_budget_exceeded",
-          message: "Single SSE event exceeded size budget",
-          retryable: false,
-        };
-        return;
-      }
-
-      const normalizedBuf = buffer.replace(/\r\n/g, "\n");
-      const blocks = normalizedBuf.split("\n\n");
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      const blocks = buffer.split("\n\n");
       buffer = blocks.pop() ?? "";
 
       for (const block of blocks) {
-        const event = parseSseEventBlock(block);
-        if (!event) continue;
-        yield event;
-        if (event.type === "done" || event.type === "error") {
-          terminated = true;
-          break;
+        const parsed = parseSseEventBlock(block);
+        if (!parsed) continue;
+        yield parsed;
+        if (parsed.type === "done" || parsed.type === "error") {
+          return;
         }
       }
     }
 
-    if (!terminated && buffer.trim()) {
-      const tail = parseSseEventBlock(buffer.replace(/\r\n/g, "\n"));
+    if (buffer.trim().length > 0) {
+      const tail = parseSseEventBlock(buffer);
       if (tail) {
         yield tail;
       }
     }
+  } catch (err) {
+    if (signal?.aborted) {
+      yield { type: "done", finishReason: "aborted" };
+      return;
+    }
+    yield {
+      type: "error",
+      code: "internal",
+      message:
+        err instanceof Error ? err.message.slice(0, 200) : "SSE stream error",
+      retryable: true,
+    };
   } finally {
-    signal.removeEventListener("abort", onAbort);
+    try {
+      await reader.cancel();
+    } catch {
+      // Ignore already-closed reader
+    }
     reader.releaseLock();
   }
 }
@@ -95,7 +96,6 @@ function parseSseEventBlock(block: string): NormalizedSseEvent | null {
 
   for (const line of lines) {
     if (!line || line.startsWith(":")) {
-      // `: ping` keepalive comment line — ignore
       continue;
     }
     if (line.startsWith("data:")) {
@@ -107,7 +107,10 @@ function parseSseEventBlock(block: string): NormalizedSseEvent | null {
   const payload = dataLines.join("\n").trim();
   if (!payload || payload === "[DONE]") return null;
 
-  if (new TextEncoder().encode(payload).byteLength > SSE_STREAM_LIMITS.MAX_EVENT_BYTES) {
+  if (
+    new TextEncoder().encode(payload).byteLength >
+    SSE_STREAM_LIMITS.MAX_EVENT_BYTES
+  ) {
     return {
       type: "error",
       code: "stream_budget_exceeded",
@@ -122,28 +125,73 @@ function parseSseEventBlock(block: string): NormalizedSseEvent | null {
 
 /**
  * Direct-mode upstream streaming client (`routeMode === 'direct'`).
- * API key stays strictly on-device; supports OpenAI-compatible, Gemini (`x-goog-api-key` header, NEVER `?key=`),
- * Anthropic, and OpenRouter, normalizing into `NormalizedSseEvent`.
+ * Security invariants (CONTRACT §1.2, §3.1 & GPT Blockers #3 & #4):
+ * - Direct credential is strictly bound to `(userId, providerId, confirmedOrigin)`;
+ *   refuses to send if target URL origin does not match `credential.confirmedOrigin`.
+ * - Forces `redirect: "manual"` and rejects all 3xx / opaque redirects so custom headers
+ *   (`Authorization`, `x-goog-api-key`, `x-api-key`) can NEVER leak cross-origin on redirect.
+ * - Enforces `SSE_STREAM_LIMITS` per-event and cumulative byte budgets.
+ * - Validates every upstream citation strictly through `WebCitationSchema` (SafeHttpUrlSchema).
  */
 export async function* streamDirectUpstream(
   provider: OwnProviderView,
-  localApiKey: string,
+  credential: BoundDirectCredential,
   req: ProxyChatRequest,
   signal: AbortSignal,
 ): AsyncGenerator<NormalizedSseEvent, void, unknown> {
   const requestId = `direct-${crypto.randomUUID()}`;
+  const expectedOrigin = resolveProviderUpstreamOrigin(
+    provider.kind,
+    provider.baseUrl,
+  );
+  if (!expectedOrigin || expectedOrigin !== credential.confirmedOrigin) {
+    yield {
+      type: "error",
+      code: "upstream_auth",
+      message:
+        "直连渠道地址已变更或未确认，请先在「设置 → 渠道管理」重新确认本机 API Key",
+      retryable: false,
+    };
+    return;
+  }
+
+  const built = buildDirectHttpRequest(provider, credential.apiKey, req);
+  let targetOrigin: string;
+  try {
+    targetOrigin = new URL(built.url).origin;
+  } catch {
+    yield {
+      type: "error",
+      code: "upstream_bad_request",
+      message: "Invalid direct upstream URL",
+      retryable: false,
+    };
+    return;
+  }
+
+  if (targetOrigin !== credential.confirmedOrigin) {
+    yield {
+      type: "error",
+      code: "upstream_auth",
+      message: "Target origin mismatch with confirmed direct credential",
+      retryable: false,
+    };
+    return;
+  }
+
   yield { type: "start", requestId, modelId: req.modelId };
 
-  const built = buildDirectHttpRequest(provider, localApiKey, req);
   let resp: Response;
   try {
     resp = await fetch(built.url, {
       method: "POST",
       headers: built.headers,
       body: JSON.stringify(built.body),
+      redirect: "manual",
+      credentials: "omit",
       signal,
     });
-  } catch (err) {
+  } catch {
     if (signal.aborted) {
       yield { type: "done", finishReason: "aborted" };
       return;
@@ -157,8 +205,21 @@ export async function* streamDirectUpstream(
     return;
   }
 
+  // Block redirects so custom credential headers (`x-goog-api-key`, `x-api-key`, `Authorization`) are NEVER forwarded!
+  if (
+    resp.type === "opaqueredirect" ||
+    (resp.status >= 300 && resp.status < 400)
+  ) {
+    yield {
+      type: "error",
+      code: "upstream_bad_request",
+      message: "已拦截直连上游重定向以防止本机凭据跨源泄露",
+      retryable: false,
+    };
+    return;
+  }
+
   if (!resp.ok || !resp.body) {
-    // Strictly sanitize error message without echoing raw upstream body or key prefixes!
     const code =
       resp.status === 401 || resp.status === 403
         ? "upstream_auth"
@@ -179,11 +240,28 @@ export async function* streamDirectUpstream(
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
+  let totalBytes = 0;
 
   try {
     while (true) {
+      if (signal.aborted) {
+        yield { type: "done", finishReason: "aborted" };
+        return;
+      }
       const { value, done } = await reader.read();
       if (done) break;
+
+      totalBytes += value.byteLength;
+      if (totalBytes > SSE_STREAM_LIMITS.MAX_TOTAL_BYTES) {
+        yield {
+          type: "error",
+          code: "stream_budget_exceeded",
+          message: "Direct upstream stream exceeded cumulative byte budget",
+          retryable: false,
+        };
+        return;
+      }
+
       buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
       const parts = buf.split("\n\n");
       buf = parts.pop() ?? "";
@@ -196,6 +274,18 @@ export async function* streamDirectUpstream(
         if (dataLines.length === 0) continue;
         const raw = dataLines.join("\n").trim();
         if (!raw || raw === "[DONE]") continue;
+        if (
+          new TextEncoder().encode(raw).byteLength >
+          SSE_STREAM_LIMITS.MAX_EVENT_BYTES
+        ) {
+          yield {
+            type: "error",
+            code: "stream_budget_exceeded",
+            message: "Direct upstream single event exceeded byte budget",
+            retryable: false,
+          };
+          return;
+        }
         try {
           const obj = JSON.parse(raw) as Record<string, unknown>;
           for (const ev of mapRawDirectChunk(provider.kind, obj)) {
@@ -219,6 +309,11 @@ export async function* streamDirectUpstream(
       retryable: true,
     };
   } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // Ignore
+    }
     reader.releaseLock();
   }
 }
@@ -228,7 +323,9 @@ function buildDirectHttpRequest(
   apiKey: string,
   req: ProxyChatRequest,
 ): { url: string; headers: Record<string, string>; body: unknown } {
-  const cleanBase = (provider.baseUrl ?? defaultBaseUrl(provider.kind)).replace(/\/+$/, "");
+  const cleanBase = (
+    provider.baseUrl ?? defaultDirectBaseUrl(provider.kind)
+  ).replace(/\/+$/, "");
 
   if (provider.kind === "gemini") {
     const url = `${cleanBase}/v1beta/models/${encodeURIComponent(req.modelId)}:streamGenerateContent?alt=sse`;
@@ -290,28 +387,19 @@ function buildDirectHttpRequest(
   };
 }
 
-function defaultBaseUrl(kind: OwnProviderView["kind"]): string {
-  switch (kind) {
-    case "gemini":
-      return "https://generativelanguage.googleapis.com";
-    case "anthropic":
-      return "https://api.anthropic.com";
-    case "openrouter":
-      return "https://openrouter.ai/api/v1";
-    case "openai_compatible":
-      return "https://api.openai.com/v1";
-  }
-}
-
 function mapRawDirectChunk(
   kind: OwnProviderView["kind"],
   chunk: Record<string, unknown>,
 ): NormalizedSseEvent[] {
   const out: NormalizedSseEvent[] = [];
   if (kind === "gemini") {
-    const candidates = chunk.candidates as Array<Record<string, unknown>> | undefined;
+    const candidates = chunk.candidates as
+      | Array<Record<string, unknown>>
+      | undefined;
     const first = candidates?.[0];
-    const content = first?.content as { parts?: Array<{ text?: string; thought?: boolean }> } | undefined;
+    const content = first?.content as
+      | { parts?: Array<{ text?: string; thought?: boolean }> }
+      | undefined;
     for (const part of content?.parts ?? []) {
       if (part.text) {
         out.push(
@@ -324,26 +412,38 @@ function mapRawDirectChunk(
     const grounding = first?.groundingMetadata as
       | { groundingChunks?: Array<{ web?: { uri?: string; title?: string } }> }
       | undefined;
-    grounding?.groundingChunks?.forEach((gc, idx) => {
-      if (gc.web?.uri && /^https?:\/\//i.test(gc.web.uri)) {
-        out.push({
-          type: "citation",
-          citation: {
-            index: idx + 1,
-            title: gc.web.title || gc.web.uri,
-            url: gc.web.uri,
-            domain: gc.web.title || new URL(gc.web.uri).hostname,
-            snippet: "",
-            fetchedExcerpt: null,
-          },
-        });
+    let validCitationIdx = 0;
+    for (const gc of grounding?.groundingChunks ?? []) {
+      const uri = gc.web?.uri;
+      if (typeof uri !== "string") continue;
+      let domain = gc.web?.title?.trim() ?? "";
+      if (!domain) {
+        try {
+          domain = new URL(uri).hostname;
+        } catch {
+          continue;
+        }
       }
-    });
+      const checked = WebCitationSchema.safeParse({
+        index: validCitationIdx + 1,
+        title: (gc.web?.title?.trim() || uri).slice(0, 500),
+        url: uri,
+        domain: domain.slice(0, 255),
+        snippet: "",
+        fetchedExcerpt: null,
+      });
+      if (checked.success) {
+        validCitationIdx += 1;
+        out.push({ type: "citation", citation: checked.data });
+      }
+    }
     return out;
   }
 
   if (kind === "anthropic") {
-    const delta = chunk.delta as { type?: string; text?: string; thinking?: string } | undefined;
+    const delta = chunk.delta as
+      | { type?: string; text?: string; thinking?: string }
+      | undefined;
     if (delta?.type === "thinking_delta" && delta.thinking) {
       out.push({ type: "reasoning_delta", text: delta.thinking });
     } else if (delta?.text) {
@@ -353,7 +453,13 @@ function mapRawDirectChunk(
   }
 
   const choices = chunk.choices as
-    | Array<{ delta?: { content?: string; reasoning_content?: string; reasoning?: string } }>
+    | Array<{
+        delta?: {
+          content?: string;
+          reasoning_content?: string;
+          reasoning?: string;
+        };
+      }>
     | undefined;
   const d = choices?.[0]?.delta;
   const reasoning = d?.reasoning_content ?? d?.reasoning;

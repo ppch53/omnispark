@@ -16,6 +16,20 @@ import {
 } from "@omnispark/shared";
 import { OmniSparkHttpError, type OmniSparkBackendAdapter } from "./types.js";
 
+/**
+ * Frozen push batch preserving its original `(syncEpoch, lastSyncedCursor, idempotencyKey, payload)`
+ * across cursor advances and network retries (GPT Blocker #2).
+ */
+export interface PendingPushBatch {
+  idempotencyKey: string;
+  syncEpoch: string;
+  lastSyncedCursor: number;
+  conversations: Record<string, ConversationPatch>;
+  messages: Record<string, MessagePatch>;
+  preferences: UserPreferencesPatch | null;
+  frozen: boolean;
+}
+
 export interface SyncStateSnapshot {
   localEpoch: string | null;
   localCursor: number;
@@ -24,11 +38,26 @@ export interface SyncStateSnapshot {
   messagesByConversation: Record<string, Message[]>;
   orphanMessages: Record<string, Message[]>;
   preferences: UserPreferences | null;
-  pendingConversations: Record<string, ConversationPatch>;
-  pendingMessages: Record<string, MessagePatch>;
-  pendingPreferences: UserPreferencesPatch | null;
+  /** Ordered queue of pending push batches pinned to their creation epoch & cursor */
+  pendingBatches: PendingPushBatch[];
   isolatedStaleBatchesCount: number;
   isSyncing: boolean;
+}
+
+interface SyncDataBuffer {
+  conversations: Record<string, Conversation>;
+  messagesByConversation: Record<string, Message[]>;
+  orphanMessages: Record<string, Message[]>;
+  preferences: UserPreferences | null;
+}
+
+function createEmptyBuffer(): SyncDataBuffer {
+  return {
+    conversations: {},
+    messagesByConversation: {},
+    orphanMessages: {},
+    preferences: null,
+  };
 }
 
 export function createInitialSyncSnapshot(): SyncStateSnapshot {
@@ -40,22 +69,33 @@ export function createInitialSyncSnapshot(): SyncStateSnapshot {
     messagesByConversation: {},
     orphanMessages: {},
     preferences: null,
-    pendingConversations: {},
-    pendingMessages: {},
-    pendingPreferences: null,
+    pendingBatches: [],
     isolatedStaleBatchesCount: 0,
     isSyncing: false,
   };
 }
 
 /**
- * Pure, deterministic Sync State Machine strictly implementing CONTRACT.md §4:
- * - Epoch & cursor validation on `auth:ok`, `pull`, and `push`
- * - `mode=full` multi-page snapshot pull independent of `minValidCursor` with `syncEpoch` + `snapshotCursor` locking
- * - Immediate isolation/clearing of stale offline queue on epoch/GC reset (never resurrects tombstones)
- * - `localCursor` ONLY advances via `pull` or contiguous `sync:delta` (`fromCursor === localCursor`), NEVER from `SyncPushResponse.latestCursor`
- * - Orphan message buffering across/within pagination pages
- * - Zero-leakage `SyncRejectedItem` reconciliation (`conflict` -> authoritative `current`; `expired/not_found/forbidden/invalid` -> purge local item)
+ * Normalizes any hydrated snapshot safely (handles older cached shapes cleanly).
+ */
+function hydrateSnapshot(raw: SyncStateSnapshot): SyncStateSnapshot {
+  const cloned = structuredClone(raw);
+  return {
+    ...createInitialSyncSnapshot(),
+    ...cloned,
+    pendingBatches: Array.isArray(cloned.pendingBatches)
+      ? cloned.pendingBatches
+      : [],
+  };
+}
+
+/**
+ * Deterministic Sync State Machine strictly implementing CONTRACT.md §4 & GPT Blocker #1/#2:
+ * - Single non-reentrant reset loop (`performFullReset`) staging full scan + post-snapshot catch-up delta
+ *   into a temporary buffer before atomic publication — zero self-await deadlock, zero mid-scan WS/HTTP pollution.
+ * - Monotonic `operationSeq` + `dispose()` invalidating stale in-flight HTTP/WS callbacks on reset, logout, or account switch.
+ * - Frozen `PendingPushBatch` queue locking original `(syncEpoch, lastSyncedCursor, idempotencyKey, payload)`
+ *   so cursor advances NEVER relabel older edits and dropped-response retries replay the exact same batch.
  */
 export class SyncEngine {
   private state: SyncStateSnapshot;
@@ -63,6 +103,10 @@ export class SyncEngine {
   private readonly onChange: (snapshot: SyncStateSnapshot) => void;
   private activeResetPromise: Promise<void> | null = null;
   private activePullPromise: Promise<void> | null = null;
+  private activePushPromise: Promise<void> | null = null;
+  private resetInProgress = false;
+  private disposed = false;
+  private operationSeq = 0;
 
   constructor(
     adapter: Pick<OmniSparkBackendAdapter, "syncPull" | "syncPush">,
@@ -72,8 +116,24 @@ export class SyncEngine {
     this.adapter = adapter;
     this.onChange = onChange;
     this.state = initialSnapshot
-      ? structuredClone(initialSnapshot)
+      ? hydrateSnapshot(initialSnapshot)
       : createInitialSyncSnapshot();
+  }
+
+  /**
+   * Permanently invalidates this SyncEngine instance (called on logout, revocation, or account switch).
+   * Any in-flight HTTP responses or queued callbacks are silently discarded and will NEVER call `onChange`.
+   */
+  dispose(): void {
+    this.disposed = true;
+    this.operationSeq += 1;
+    this.activeResetPromise = null;
+    this.activePullPromise = null;
+    this.activePushPromise = null;
+  }
+
+  isDisposed(): boolean {
+    return this.disposed;
   }
 
   getSnapshot(): SyncStateSnapshot {
@@ -85,10 +145,15 @@ export class SyncEngine {
   }
 
   private emit(): void {
-    this.onChange({ ...this.state });
+    if (this.disposed) return;
+    this.onChange({
+      ...this.state,
+      pendingBatches: this.state.pendingBatches.map((b) => ({ ...b })),
+    });
   }
 
   private updateServerClock(serverTime: number): void {
+    if (this.disposed) return;
     this.state.serverTimeOffsetMs = serverTime - Date.now();
   }
 
@@ -98,6 +163,7 @@ export class SyncEngine {
   async handleAuthOk(
     frame: Extract<WsServerFrame, { type: "auth:ok" }>,
   ): Promise<void> {
+    if (this.disposed) return;
     this.updateServerClock(frame.serverTime);
     const { localEpoch, localCursor } = this.state;
 
@@ -121,11 +187,13 @@ export class SyncEngine {
 
   /**
    * CONTRACT §4.3: Handle WS `sync:delta` frame.
+   * Ignored while a full reset is staging (post-snapshot catch-up delta covers concurrent writes atomically).
    * Drops frame and triggers `pullDelta()` immediately if `fromCursor !== localCursor`.
    */
   async handleWsDelta(
     frame: Extract<WsServerFrame, { type: "sync:delta" }>,
   ): Promise<void> {
+    if (this.disposed || this.resetInProgress) return;
     if (!this.state.localEpoch) {
       await this.performFullReset();
       return;
@@ -134,12 +202,15 @@ export class SyncEngine {
       await this.pullDelta();
       return;
     }
-    this.applyIncomingBatch(
+    this.applyIncomingBatchToBuffer(
+      this.state,
       frame.conversations,
       frame.messages,
       frame.preferences,
     );
     this.state.localCursor = frame.cursor;
+    // Freeze any open pending batch created at the older cursor so it retains its original lastSyncedCursor!
+    this.freezeOpenPendingBatches();
     this.emit();
   }
 
@@ -147,45 +218,56 @@ export class SyncEngine {
    * CONTRACT §4.3: Handle WS `sync:hint` frame (> 256 KiB delta).
    */
   async handleWsHint(): Promise<void> {
+    if (this.disposed || this.resetInProgress) return;
     await this.pullDelta();
   }
 
   /**
-   * CONTRACT §4.1 & §4.2: Full snapshot reset flow (`GET /api/sync/pull?mode=full&cursor=0`).
-   * Clears local synced cache AND isolates/clears stale offline pending batches so tombstones are never resurrected.
+   * CONTRACT §4.1 & §4.2 + GPT Blocker #2:
+   * Single non-reentrant reset flow:
+   * 1. Immediately wipes live state, isolates/clears stale offline pending batches, and invalidates older HTTP responses.
+   * 2. Stages all `mode=full` pages AND the post-snapshot `mode=delta` catch-up into a fresh temporary buffer.
+   * 3. If catch-up delta returns `resetRequired: true` or a new `syncEpoch`, loops cleanly in-place (ZERO deadlock!).
+   * 4. Atomically publishes the completed snapshot + epoch + cursor once verified.
    */
   async performFullReset(): Promise<void> {
+    if (this.disposed) return;
     if (this.activeResetPromise) return this.activeResetPromise;
+
+    const myOpSeq = ++this.operationSeq;
+    this.resetInProgress = true;
+    this.activePullPromise = null;
 
     this.activeResetPromise = (async () => {
       this.state.isSyncing = true;
-      const hadStaleQueue =
-        Object.keys(this.state.pendingConversations).length > 0 ||
-        Object.keys(this.state.pendingMessages).length > 0 ||
-        this.state.pendingPreferences !== null;
+      const hadStaleQueue = this.state.pendingBatches.length > 0;
 
-      // Step 1: Wipe local cache and isolate/drop stale offline queue
+      // Step 1: Wipe live state and isolate/drop all stale offline push batches immediately
       this.state.conversations = {};
       this.state.messagesByConversation = {};
       this.state.orphanMessages = {};
       this.state.preferences = null;
-      this.state.pendingConversations = {};
-      this.state.pendingMessages = {};
-      this.state.pendingPreferences = null;
+      this.state.pendingBatches = [];
+      this.state.localEpoch = null;
+      this.state.localCursor = 0;
       if (hadStaleQueue) {
         this.state.isolatedStaleBatchesCount += 1;
       }
       this.emit();
 
       try {
-        // Step 2: Paginate `mode=full` from cursor=0 until hasMore === false
-        let restartCount = 0;
-        while (restartCount < 5) {
+        let attempt = 0;
+        while (attempt < 6) {
+          if (this.disposed || myOpSeq !== this.operationSeq) return;
+          attempt += 1;
+
+          const staging = createEmptyBuffer();
           let cursor = 0;
           let lockedEpoch: string | undefined = undefined;
           let lockedSnapshotCursor: number | undefined = undefined;
-          let restartedMidScan = false;
+          let restartRequired = false;
 
+          // Step 2: Paginate `mode=full` into temporary staging buffer
           while (true) {
             const res = await this.adapter.syncPull({
               mode: "full",
@@ -196,17 +278,15 @@ export class SyncEngine {
                 : {}),
               limit: 200,
             });
+            if (this.disposed || myOpSeq !== this.operationSeq) return;
 
             this.updateServerClock(res.serverTime);
 
-            if (res.resetRequired) {
-              // Snapshot rotated mid-pagination — clear partial buffer and restart from page 1
-              this.state.conversations = {};
-              this.state.messagesByConversation = {};
-              this.state.orphanMessages = {};
-              this.state.preferences = null;
-              restartedMidScan = true;
-              restartCount += 1;
+            if (
+              res.resetRequired ||
+              (lockedEpoch !== undefined && res.syncEpoch !== lockedEpoch)
+            ) {
+              restartRequired = true;
               break;
             }
 
@@ -215,7 +295,8 @@ export class SyncEngine {
               lockedSnapshotCursor = res.snapshotCursor;
             }
 
-            this.applyIncomingBatch(
+            this.applyIncomingBatchToBuffer(
+              staging,
               res.conversations,
               res.messages,
               res.preferences,
@@ -223,23 +304,70 @@ export class SyncEngine {
 
             cursor = res.nextCursor;
             if (!res.hasMore) {
-              this.state.localEpoch = res.syncEpoch;
-              this.state.localCursor = res.nextCursor;
               break;
             }
           }
 
-          if (!restartedMidScan) {
-            break;
+          if (restartRequired || !lockedEpoch) {
+            continue;
           }
-        }
 
-        // Step 3: Catch any concurrent delta written after snapshotCursor during full scan
-        await this.pullDeltaInternal();
+          // Step 3: Catch-up `mode=delta` from snapshotCursor inside the SAME staging buffer
+          // If resetRequired or epoch shifts during catch-up, simply restart the outer loop (no recursion!)
+          let catchUpCursor = lockedSnapshotCursor ?? cursor;
+          while (true) {
+            const deltaRes = await this.adapter.syncPull({
+              mode: "delta",
+              syncEpoch: lockedEpoch,
+              cursor: catchUpCursor,
+              limit: 200,
+            });
+            if (this.disposed || myOpSeq !== this.operationSeq) return;
+
+            this.updateServerClock(deltaRes.serverTime);
+
+            if (deltaRes.resetRequired || deltaRes.syncEpoch !== lockedEpoch) {
+              restartRequired = true;
+              break;
+            }
+
+            this.applyIncomingBatchToBuffer(
+              staging,
+              deltaRes.conversations,
+              deltaRes.messages,
+              deltaRes.preferences,
+            );
+            catchUpCursor = Math.max(catchUpCursor, deltaRes.nextCursor);
+
+            if (!deltaRes.hasMore) {
+              break;
+            }
+          }
+
+          if (restartRequired) {
+            continue;
+          }
+
+          // Step 4: Atomically publish staging snapshot + committed epoch & cursor
+          if (this.disposed || myOpSeq !== this.operationSeq) return;
+          this.state.conversations = staging.conversations;
+          this.state.messagesByConversation = staging.messagesByConversation;
+          this.state.orphanMessages = staging.orphanMessages;
+          this.state.preferences = staging.preferences;
+          this.state.localEpoch = lockedEpoch;
+          this.state.localCursor = catchUpCursor;
+          break;
+        }
       } finally {
-        this.state.isSyncing = false;
-        this.activeResetPromise = null;
-        this.emit();
+        if (!this.disposed && myOpSeq === this.operationSeq) {
+          this.state.isSyncing = false;
+          this.resetInProgress = false;
+          this.activeResetPromise = null;
+          this.emit();
+        } else {
+          this.resetInProgress = false;
+          this.activeResetPromise = null;
+        }
       }
     })();
 
@@ -247,9 +375,10 @@ export class SyncEngine {
   }
 
   /**
-   * Incremental pull (`mode=delta`). Automatically falls back to `performFullReset()` if `resetRequired: true`.
+   * Incremental pull (`mode=delta`). Invalidates stale responses if a reset starts concurrently.
    */
   async pullDelta(): Promise<void> {
+    if (this.disposed) return;
     if (this.activeResetPromise) {
       await this.activeResetPromise;
       return;
@@ -261,72 +390,86 @@ export class SyncEngine {
     if (this.activePullPromise) {
       return this.activePullPromise;
     }
+
+    const myOpSeq = this.operationSeq;
+    let shouldTriggerReset = false;
+
     this.activePullPromise = (async () => {
       this.state.isSyncing = true;
       this.emit();
       try {
-        await this.pullDeltaInternal();
+        while (!this.disposed && myOpSeq === this.operationSeq && this.state.localEpoch) {
+          const expectedEpoch = this.state.localEpoch;
+          const res = await this.adapter.syncPull({
+            mode: "delta",
+            syncEpoch: expectedEpoch,
+            cursor: this.state.localCursor,
+            limit: 200,
+          });
+          if (this.disposed || myOpSeq !== this.operationSeq) return;
+
+          this.updateServerClock(res.serverTime);
+
+          if (res.resetRequired || res.syncEpoch !== expectedEpoch) {
+            shouldTriggerReset = true;
+            return;
+          }
+
+          this.applyIncomingBatchToBuffer(
+            this.state,
+            res.conversations,
+            res.messages,
+            res.preferences,
+          );
+          if (res.nextCursor > this.state.localCursor) {
+            this.state.localCursor = res.nextCursor;
+            // Freeze any older open pending batch so it keeps its original lastSyncedCursor!
+            this.freezeOpenPendingBatches();
+          }
+
+          if (!res.hasMore) {
+            break;
+          }
+        }
       } finally {
-        this.state.isSyncing = false;
-        this.activePullPromise = null;
-        this.emit();
+        if (!this.disposed && myOpSeq === this.operationSeq) {
+          this.state.isSyncing = false;
+          this.activePullPromise = null;
+          this.emit();
+        } else {
+          this.activePullPromise = null;
+        }
       }
     })();
-    return this.activePullPromise;
-  }
 
-  private async pullDeltaInternal(): Promise<void> {
-    while (this.state.localEpoch) {
-      const res = await this.adapter.syncPull({
-        mode: "delta",
-        syncEpoch: this.state.localEpoch,
-        cursor: this.state.localCursor,
-        limit: 200,
-      });
-
-      this.updateServerClock(res.serverTime);
-
-      if (res.resetRequired || res.syncEpoch !== this.state.localEpoch) {
-        this.activePullPromise = null;
-        await this.performFullReset();
-        return;
-      }
-
-      this.applyIncomingBatch(
-        res.conversations,
-        res.messages,
-        res.preferences,
-      );
-      this.state.localCursor = res.nextCursor;
-
-      if (!res.hasMore) {
-        break;
-      }
+    await this.activePullPromise;
+    if (shouldTriggerReset && !this.disposed && myOpSeq === this.operationSeq) {
+      await this.performFullReset();
     }
   }
 
-  private applyIncomingBatch(
+  private applyIncomingBatchToBuffer(
+    target: SyncDataBuffer,
     conversations: Conversation[],
     messages: Message[],
     preferences: UserPreferences | null,
   ): void {
     for (const conv of conversations) {
       if (conv.deletedAt !== null || conv.purgedAt !== null) {
-        delete this.state.conversations[conv.id];
-        delete this.state.messagesByConversation[conv.id];
-        delete this.state.orphanMessages[conv.id];
+        delete target.conversations[conv.id];
+        delete target.messagesByConversation[conv.id];
+        delete target.orphanMessages[conv.id];
         continue;
       }
-      const existing = this.state.conversations[conv.id];
+      const existing = target.conversations[conv.id];
       if (!existing || conv.version >= existing.version) {
-        this.state.conversations[conv.id] = conv;
+        target.conversations[conv.id] = conv;
       }
-      // Flush any previously stashed orphan messages for this conversation!
-      const orphans = this.state.orphanMessages[conv.id];
+      const orphans = target.orphanMessages[conv.id];
       if (orphans && orphans.length > 0) {
-        delete this.state.orphanMessages[conv.id];
+        delete target.orphanMessages[conv.id];
         for (const m of orphans) {
-          this.upsertSingleMessage(m);
+          this.upsertSingleMessageInBuffer(target, m);
         }
       }
     }
@@ -337,35 +480,41 @@ export class SyncEngine {
         : rawMsg;
 
       if (normalizedMsg.deletedAt !== null) {
-        this.removeSingleMessage(normalizedMsg.conversationId, normalizedMsg.id);
+        this.removeSingleMessageInBuffer(
+          target,
+          normalizedMsg.conversationId,
+          normalizedMsg.id,
+        );
         continue;
       }
 
-      if (!this.state.conversations[normalizedMsg.conversationId]) {
-        // Parent conversation hasn't arrived yet in pagination — stash in orphan buffer!
-        const list = this.state.orphanMessages[normalizedMsg.conversationId] ?? [];
+      if (!target.conversations[normalizedMsg.conversationId]) {
+        const list = target.orphanMessages[normalizedMsg.conversationId] ?? [];
         const idx = list.findIndex((x) => x.id === normalizedMsg.id);
         if (idx >= 0) list[idx] = normalizedMsg;
         else list.push(normalizedMsg);
-        this.state.orphanMessages[normalizedMsg.conversationId] = list;
+        target.orphanMessages[normalizedMsg.conversationId] = list;
         continue;
       }
 
-      this.upsertSingleMessage(normalizedMsg);
+      this.upsertSingleMessageInBuffer(target, normalizedMsg);
     }
 
     if (preferences) {
       if (
-        !this.state.preferences ||
-        preferences.version >= this.state.preferences.version
+        !target.preferences ||
+        preferences.version >= target.preferences.version
       ) {
-        this.state.preferences = preferences;
+        target.preferences = preferences;
       }
     }
   }
 
-  private upsertSingleMessage(msg: Message): void {
-    const list = [...(this.state.messagesByConversation[msg.conversationId] ?? [])];
+  private upsertSingleMessageInBuffer(
+    target: SyncDataBuffer,
+    msg: Message,
+  ): void {
+    const list = [...(target.messagesByConversation[msg.conversationId] ?? [])];
     const idx = list.findIndex((m) => m.id === msg.id);
     if (idx >= 0) {
       const prev = list[idx]!;
@@ -376,27 +525,68 @@ export class SyncEngine {
       list.push(msg);
     }
     list.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
-    this.state.messagesByConversation[msg.conversationId] = list;
+    target.messagesByConversation[msg.conversationId] = list;
   }
 
-  private removeSingleMessage(conversationId: string, messageId: string): void {
-    const list = this.state.messagesByConversation[conversationId];
+  private removeSingleMessageInBuffer(
+    target: SyncDataBuffer,
+    conversationId: string,
+    messageId: string,
+  ): void {
+    const list = target.messagesByConversation[conversationId];
     if (list) {
-      this.state.messagesByConversation[conversationId] = list.filter(
+      target.messagesByConversation[conversationId] = list.filter(
         (m) => m.id !== messageId,
       );
     }
-    const orphans = this.state.orphanMessages[conversationId];
+    const orphans = target.orphanMessages[conversationId];
     if (orphans) {
-      this.state.orphanMessages[conversationId] = orphans.filter(
+      target.orphanMessages[conversationId] = orphans.filter(
         (m) => m.id !== messageId,
       );
     }
   }
 
-  /* ======================== Optimistic Local Mutations + Strict Whitelist Queue ======================== */
+  /* ======================== Frozen Pending Batch Staging & Flushing ======================== */
+
+  private freezeOpenPendingBatches(): void {
+    for (const batch of this.state.pendingBatches) {
+      batch.frozen = true;
+    }
+  }
+
+  private getOrOpenWritableBatch(): PendingPushBatch | null {
+    const epoch = this.state.localEpoch;
+    if (!epoch) return null;
+    const cursor = this.state.localCursor;
+
+    const tail = this.state.pendingBatches[this.state.pendingBatches.length - 1];
+    if (
+      tail &&
+      !tail.frozen &&
+      tail.syncEpoch === epoch &&
+      tail.lastSyncedCursor === cursor &&
+      Object.keys(tail.conversations).length < SYNC_PUSH_LIMITS.MAX_CONVERSATIONS &&
+      Object.keys(tail.messages).length < SYNC_PUSH_LIMITS.MAX_MESSAGES
+    ) {
+      return tail;
+    }
+
+    const fresh: PendingPushBatch = {
+      idempotencyKey: `push-${crypto.randomUUID()}`,
+      syncEpoch: epoch,
+      lastSyncedCursor: cursor,
+      conversations: {},
+      messages: {},
+      preferences: null,
+      frozen: false,
+    };
+    this.state.pendingBatches.push(fresh);
+    return fresh;
+  }
 
   stageConversation(conv: Conversation, patch: ConversationPatch): void {
+    if (this.disposed) return;
     const strictPatch = ConversationPatchSchema.parse(patch);
     if (conv.deletedAt !== null) {
       delete this.state.conversations[conv.id];
@@ -404,114 +594,153 @@ export class SyncEngine {
     } else {
       this.state.conversations[conv.id] = conv;
     }
-    this.state.pendingConversations[conv.id] = strictPatch;
+    const batch = this.getOrOpenWritableBatch();
+    if (batch) {
+      batch.conversations[conv.id] = strictPatch;
+    }
     this.emit();
   }
 
   stageMessage(msg: Message, patch: MessagePatch): void {
+    if (this.disposed) return;
     const strictPatch = MessagePatchSchema.parse(patch);
     if (msg.deletedAt !== null) {
-      this.removeSingleMessage(msg.conversationId, msg.id);
+      this.removeSingleMessageInBuffer(this.state, msg.conversationId, msg.id);
     } else {
-      this.upsertSingleMessage(msg);
+      this.upsertSingleMessageInBuffer(this.state, msg);
     }
-    this.state.pendingMessages[msg.id] = strictPatch;
+    const batch = this.getOrOpenWritableBatch();
+    if (batch) {
+      batch.messages[msg.id] = strictPatch;
+    }
     this.emit();
   }
 
   stagePreferences(prefs: UserPreferences, patch: UserPreferencesPatch): void {
+    if (this.disposed) return;
     const strictPatch = UserPreferencesPatchSchema.parse(patch);
     this.state.preferences = prefs;
-    this.state.pendingPreferences = strictPatch;
+    const batch = this.getOrOpenWritableBatch();
+    if (batch) {
+      batch.preferences = strictPatch;
+    }
     this.emit();
   }
 
   applyPromotedConversation(conv: Conversation): void {
+    if (this.disposed) return;
     this.state.conversations[conv.id] = conv;
-    delete this.state.pendingConversations[conv.id];
+    // Remove un-frozen pending conversation patches for this now-promoted conversation
+    for (const batch of this.state.pendingBatches) {
+      if (!batch.frozen) {
+        delete batch.conversations[conv.id];
+      }
+    }
+    this.pruneEmptyPendingBatches();
     this.emit();
   }
 
+  private pruneEmptyPendingBatches(): void {
+    this.state.pendingBatches = this.state.pendingBatches.filter(
+      (b) =>
+        Object.keys(b.conversations).length > 0 ||
+        Object.keys(b.messages).length > 0 ||
+        b.preferences !== null,
+    );
+  }
+
   /**
-   * Flushes staged mutations via `POST /api/sync/push` strictly following CONTRACT §4.1:
-   * - Requires valid `localEpoch`;
-   * - Sends `syncEpoch`, `lastSyncedCursor: localCursor`, and `idempotencyKey`;
-   * - NEVER overwrites `localCursor` with `res.latestCursor`!
+   * Flushes frozen pending batches sequentially via `POST /api/sync/push` strictly following CONTRACT §4.1:
+   * - Freezes head batch before sending, locking its original `(syncEpoch, lastSyncedCursor, idempotencyKey, payload)`;
+   * - If a network error / dropped response occurs, the exact same frozen batch stays at index 0 for idempotent retry;
+   * - NEVER overwrites `localCursor` with `res.latestCursor`;
    * - On `409 sync_epoch_mismatch` or `409 sync_cursor_stale`, immediately runs `performFullReset()`.
    */
   async flushPushQueue(): Promise<void> {
-    if (!this.state.localEpoch) {
-      return;
+    if (this.disposed || this.resetInProgress) return;
+    if (this.activePushPromise) {
+      return this.activePushPromise;
     }
 
-    const conversations = Object.values(this.state.pendingConversations).slice(
-      0,
-      SYNC_PUSH_LIMITS.MAX_CONVERSATIONS,
-    );
-    const messages = Object.values(this.state.pendingMessages).slice(
-      0,
-      SYNC_PUSH_LIMITS.MAX_MESSAGES,
-    );
-    const preferences = this.state.pendingPreferences;
+    const myOpSeq = this.operationSeq;
+    let triggerResetAfter = false;
 
-    if (
-      conversations.length === 0 &&
-      messages.length === 0 &&
-      preferences === null
-    ) {
-      return;
-    }
+    this.activePushPromise = (async () => {
+      while (
+        !this.disposed &&
+        !this.resetInProgress &&
+        myOpSeq === this.operationSeq &&
+        this.state.pendingBatches.length > 0
+      ) {
+        this.pruneEmptyPendingBatches();
+        const head = this.state.pendingBatches[0];
+        if (!head) break;
 
-    const req: SyncPushRequest = {
-      syncEpoch: this.state.localEpoch,
-      lastSyncedCursor: this.state.localCursor,
-      idempotencyKey: `push-${crypto.randomUUID()}`,
-      conversations,
-      messages,
-      preferences,
-    };
+        // Freeze batch so concurrent edits create a new batch and retries reuse exact key/cursor/payload!
+        head.frozen = true;
+
+        const req: SyncPushRequest = {
+          syncEpoch: head.syncEpoch,
+          lastSyncedCursor: head.lastSyncedCursor,
+          idempotencyKey: head.idempotencyKey,
+          conversations: Object.values(head.conversations),
+          messages: Object.values(head.messages),
+          preferences: head.preferences,
+        };
+
+        try {
+          const res = await this.adapter.syncPush(req);
+          if (this.disposed || myOpSeq !== this.operationSeq) return;
+
+          this.updateServerClock(res.serverTime);
+
+          // Remove ONLY the completed frozen head batch
+          if (this.state.pendingBatches[0] === head) {
+            this.state.pendingBatches.shift();
+          }
+
+          for (const item of res.rejected) {
+            this.reconcileRejectedItem(item, head);
+          }
+
+          this.emit();
+
+          if (res.latestCursor > this.state.localCursor) {
+            await this.pullDelta();
+          }
+        } catch (err) {
+          if (this.disposed || myOpSeq !== this.operationSeq) return;
+          if (
+            err instanceof OmniSparkHttpError &&
+            err.status === 409 &&
+            (err.code === "sync_epoch_mismatch" ||
+              err.code === "sync_cursor_stale")
+          ) {
+            triggerResetAfter = true;
+            return;
+          }
+          // Transient error / dropped response: keep `head` frozen at index 0 with exact idempotencyKey for retry!
+          throw err;
+        }
+      }
+    })();
 
     try {
-      const res = await this.adapter.syncPush(req);
-      this.updateServerClock(res.serverTime);
+      await this.activePushPromise;
+    } finally {
+      this.activePushPromise = null;
+    }
 
-      // Clear accepted items from pending queue (WITHOUT touching localCursor!)
-      for (const cid of res.acceptedConversationIds) {
-        delete this.state.pendingConversations[cid];
-      }
-      for (const mid of res.acceptedMessageIds) {
-        delete this.state.pendingMessages[mid];
-      }
-      if (res.acceptedPreferences) {
-        this.state.pendingPreferences = null;
-      }
-
-      // Reconcile rejected items
-      for (const item of res.rejected) {
-        this.reconcileRejectedItem(item);
-      }
-
-      this.emit();
-      // Pull authoritative delta to advance localCursor cleanly if server cursor moved ahead
-      if (res.latestCursor > this.state.localCursor) {
-        await this.pullDelta();
-      }
-    } catch (err) {
-      if (
-        err instanceof OmniSparkHttpError &&
-        err.status === 409 &&
-        (err.code === "sync_epoch_mismatch" || err.code === "sync_cursor_stale")
-      ) {
-        await this.performFullReset();
-        return;
-      }
-      throw err;
+    if (triggerResetAfter && !this.disposed && myOpSeq === this.operationSeq) {
+      await this.performFullReset();
     }
   }
 
-  private reconcileRejectedItem(item: SyncRejectedItem): void {
+  private reconcileRejectedItem(
+    item: SyncRejectedItem,
+    batch: PendingPushBatch,
+  ): void {
     if (item.entity === "conversation") {
-      delete this.state.pendingConversations[item.id];
       if (item.reason === "conflict") {
         if (item.current.deletedAt !== null || item.current.purgedAt !== null) {
           delete this.state.conversations[item.id];
@@ -520,7 +749,6 @@ export class SyncEngine {
           this.state.conversations[item.id] = item.current;
         }
       } else {
-        // forbidden | not_found | invalid | expired -> current is strictly null, purge local copy!
         delete this.state.conversations[item.id];
         delete this.state.messagesByConversation[item.id];
       }
@@ -528,22 +756,28 @@ export class SyncEngine {
     }
 
     if (item.entity === "message") {
-      const staged = this.state.pendingMessages[item.id];
-      delete this.state.pendingMessages[item.id];
+      const staged = batch.messages[item.id];
       if (item.reason === "conflict") {
         if (item.current.deletedAt !== null) {
-          this.removeSingleMessage(item.current.conversationId, item.id);
+          this.removeSingleMessageInBuffer(
+            this.state,
+            item.current.conversationId,
+            item.id,
+          );
         } else {
-          this.upsertSingleMessage(item.current);
+          this.upsertSingleMessageInBuffer(this.state, item.current);
         }
       } else if (staged) {
-        this.removeSingleMessage(staged.conversationId, item.id);
+        this.removeSingleMessageInBuffer(
+          this.state,
+          staged.conversationId,
+          item.id,
+        );
       }
       return;
     }
 
     if (item.entity === "preferences") {
-      this.state.pendingPreferences = null;
       if (item.reason === "conflict") {
         this.state.preferences = item.current;
       }

@@ -1092,15 +1092,20 @@ export class MockBackendAdapter implements OmniSparkBackendAdapter {
     provider: ProviderView,
     req: ProxyChatRequest,
     signal: AbortSignal,
-    localDirectApiKey?: string | null,
+    localDirectCredential?: { apiKey: string; confirmedOrigin: string } | null,
   ): AsyncGenerator<NormalizedSseEvent, void, unknown> {
     this.requireActiveUser();
 
-    if (!provider.isShared && provider.routeMode === "direct" && !localDirectApiKey) {
+    if (
+      !provider.isShared &&
+      provider.routeMode === "direct" &&
+      (!localDirectCredential || !localDirectCredential.apiKey)
+    ) {
       yield {
         type: "error",
         code: "upstream_auth",
-        message: "本机直连渠道尚未填写本地 API Key，请在「设置 → 模型与渠道」保存在本机（不会上传服务器）",
+        message:
+          "本机直连渠道尚未为当前地址确认本地 API Key，请在「设置 → 模型与渠道」保存在本机（不会上传服务器）",
         retryable: false,
       };
       return;

@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@omnispark/shared": "workspace:*",
+    "@tauri-apps/api": "^2.13.0",
     "@tiptap/extension-color": "^2.11.5",
     "@tiptap/extension-highlight": "^2.11.5",
     "@tiptap/extension-link": "^2.11.5",

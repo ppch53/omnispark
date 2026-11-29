@@ -1,4 +1,5 @@
 import {
+  preflightRawRichDoc,
   RichDocJsonSchema,
   SafeLinkHrefSchema,
   type RichDocJson,
@@ -57,12 +58,21 @@ export function normalizeHexColor(raw: unknown): string | undefined {
 }
 
 /**
- * Cleans Tiptap's internal editor.getJSON() representation (which may attach empty `attrs: {}`
- * on bold/italic/code marks or extra `class` attributes on links) and then validates + returns
- * the canonical `RichDocJsonSchema.parse(...)` output.
+ * Re-exported non-recursive bounded preflight check from @omnispark/shared (CONTRACT §6.1 & GPT Blocker #4).
+ */
+export const preflightRawTiptapInput = preflightRawRichDoc;
+
+/**
+ * Bounded preflight (shared non-recursive checker) -> iterative (non-recursive) Tiptap normalization
+ * -> strict `RichDocJsonSchema.parse(...)`.
+ * Never recurses on untrusted input and rejects disallowed nodes or oversized trees before transformation.
  */
 export function prepareTiptapJsonForSend(editorJson: unknown): RichDocJson {
-  const cleaned = cleanTiptapNode(editorJson);
+  const pre = preflightRawRichDoc(editorJson);
+  if (!pre.ok) {
+    throw new Error(pre.reason);
+  }
+  const cleaned = cleanTiptapTreeIteratively(editorJson as Record<string, unknown>);
   return RichDocJsonSchema.parse(cleaned);
 }
 
@@ -109,250 +119,233 @@ function cleanTiptapMark(rawMark: unknown): RichMark | null {
   }
 }
 
-function cleanTiptapNode(rawNode: unknown): Record<string, unknown> {
-  if (!rawNode || typeof rawNode !== "object" || Array.isArray(rawNode)) {
-    return { type: "doc", content: [] };
-  }
-  const n = rawNode as Record<string, unknown>;
-  const type = n.type;
-  const attrs =
-    n.attrs && typeof n.attrs === "object" && !Array.isArray(n.attrs)
-      ? (n.attrs as Record<string, unknown>)
-      : undefined;
-  const rawContent = Array.isArray(n.content) ? n.content : undefined;
-  const children = rawContent?.map(cleanTiptapNode);
+function cleanTiptapTreeIteratively(
+  root: Record<string, unknown>,
+): Record<string, unknown> {
+  const buildShell = (n: Record<string, unknown>): Record<string, unknown> => {
+    const type = n.type;
+    const attrs =
+      n.attrs && typeof n.attrs === "object" && !Array.isArray(n.attrs)
+        ? (n.attrs as Record<string, unknown>)
+        : undefined;
 
-  switch (type) {
-    case "doc":
-      return { type: "doc", content: children ?? [] };
-    case "paragraph":
-    case "bulletList":
-    case "listItem":
-    case "blockquote":
-      return children && children.length > 0
-        ? { type, content: children }
-        : { type };
-    case "hardBreak":
-    case "horizontalRule":
-      return { type };
-    case "heading": {
-      const rawLevel = typeof attrs?.level === "number" ? Math.round(attrs.level) : 2;
-      const level = Math.min(4, Math.max(1, rawLevel));
-      return children && children.length > 0
-        ? { type: "heading", attrs: { level }, content: children }
-        : { type: "heading", attrs: { level } };
+    switch (type) {
+      case "doc":
+        return { type: "doc", content: [] as Record<string, unknown>[] };
+      case "paragraph":
+      case "bulletList":
+      case "listItem":
+      case "blockquote":
+        return { type };
+      case "hardBreak":
+      case "horizontalRule":
+        return { type };
+      case "heading": {
+        const rawLevel = typeof attrs?.level === "number" ? Math.round(attrs.level) : 2;
+        const level = Math.min(4, Math.max(1, rawLevel));
+        return { type: "heading", attrs: { level } };
+      }
+      case "orderedList": {
+        const start =
+          typeof attrs?.start === "number" && attrs.start >= 1 && attrs.start <= 1000
+            ? Math.round(attrs.start)
+            : undefined;
+        return start !== undefined
+          ? { type: "orderedList", attrs: { start } }
+          : { type: "orderedList" };
+      }
+      case "codeBlock": {
+        const rawLang = typeof attrs?.language === "string" ? attrs.language.trim() : "";
+        const safeLang = /^[a-zA-Z0-9_+#.-]{1,32}$/.test(rawLang) ? rawLang : null;
+        return { type: "codeBlock", attrs: { language: safeLang } };
+      }
+      case "text": {
+        const text = typeof n.text === "string" ? n.text : "";
+        const rawMarks = Array.isArray(n.marks) ? n.marks : [];
+        const marks = rawMarks
+          .map(cleanTiptapMark)
+          .filter((item): item is RichMark => item !== null)
+          .slice(0, 8);
+        return marks.length > 0 ? { type: "text", text, marks } : { type: "text", text };
+      }
+      default:
+        // Reject unknown node types rather than silently transforming raw HTML nodes
+        throw new Error(`Disallowed rich document node type: ${String(type)}`);
     }
-    case "orderedList": {
-      const start =
-        typeof attrs?.start === "number" && attrs.start >= 1 && attrs.start <= 1000
-          ? Math.round(attrs.start)
-          : undefined;
-      return {
-        type: "orderedList",
-        ...(start !== undefined ? { attrs: { start } } : {}),
-        ...(children && children.length > 0 ? { content: children } : {}),
-      };
+  };
+
+  const cleanedRoot = buildShell(root);
+  const stack: Array<{
+    raw: Record<string, unknown>;
+    target: Record<string, unknown>;
+  }> = [{ raw: root, target: cleanedRoot }];
+
+  while (stack.length > 0) {
+    const { raw, target } = stack.pop()!;
+    const rawContent = Array.isArray(raw.content)
+      ? (raw.content as Record<string, unknown>[])
+      : undefined;
+    if (!rawContent || rawContent.length === 0) continue;
+
+    const targetChildren: Record<string, unknown>[] = [];
+    for (const childRaw of rawContent) {
+      const childClean = buildShell(childRaw);
+      targetChildren.push(childClean);
     }
-    case "codeBlock": {
-      const rawLang = typeof attrs?.language === "string" ? attrs.language.trim() : "";
-      const safeLang = /^[a-zA-Z0-9_+#.-]{1,32}$/.test(rawLang) ? rawLang : null;
-      return {
-        type: "codeBlock",
-        attrs: { language: safeLang },
-        ...(children && children.length > 0 ? { content: children } : {}),
-      };
+    target.content = targetChildren;
+
+    for (let i = rawContent.length - 1; i >= 0; i -= 1) {
+      stack.push({ raw: rawContent[i]!, target: targetChildren[i]! });
     }
-    case "text": {
-      const text = typeof n.text === "string" ? n.text : "";
-      const rawMarks = Array.isArray(n.marks) ? n.marks : [];
-      const marks = rawMarks
-        .map(cleanTiptapMark)
-        .filter((item): item is RichMark => item !== null)
-        .slice(0, 8);
-      return marks.length > 0 ? { type: "text", text, marks } : { type: "text", text };
-    }
-    default:
-      return { type: "paragraph" };
   }
+
+  return cleanedRoot;
 }
 
 /**
  * Serializes a validated RichDocJson AST into clean Markdown for LLM prompts and fallback display.
  */
 export function richDocToMarkdown(doc: RichDocJson): string {
-  const validated = RichDocJsonSchema.parse(doc);
-  const blocks = (validated.content ?? [])
-    .map((node) => serializeBlockNode(node, 0))
-    .filter((chunk) => chunk.length > 0);
+  const blocks: string[] = [];
+  for (const node of doc.content) {
+    const rendered = serializeBlockNode(node, 0);
+    if (rendered !== null) blocks.push(rendered);
+  }
   return blocks.join("\n\n").trim();
 }
 
-function serializeBlockNode(node: RichNode, indentLevel: number): string {
-  const indent = "  ".repeat(indentLevel);
+function serializeBlockNode(node: RichNode, indent: number): string | null {
+  const pad = "  ".repeat(indent);
   switch (node.type) {
     case "paragraph":
-      return serializeInlineNodes(node.content ?? []);
+      return `${pad}${serializeInlineNodes(node.content ?? [])}`;
     case "heading": {
-      const level = Math.min(
-        4,
-        Math.max(1, Number((node.attrs as { level?: number } | undefined)?.level ?? 2)),
-      );
-      return `${"#".repeat(level)} ${serializeInlineNodes(node.content ?? [])}`.trim();
+      const level = Number(node.attrs?.level ?? 2);
+      const hashes = "#".repeat(Math.min(4, Math.max(1, level)));
+      return `${pad}${hashes} ${serializeInlineNodes(node.content ?? [])}`;
     }
     case "blockquote": {
       const inner = (node.content ?? [])
-        .map((child) => serializeBlockNode(child, indentLevel))
+        .map((c) => serializeBlockNode(c, 0))
+        .filter((s): s is string => Boolean(s))
         .join("\n");
       return inner
         .split("\n")
-        .map((line) => (line ? `> ${line}` : ">"))
+        .map((line) => `${pad}> ${line}`)
         .join("\n");
     }
     case "codeBlock": {
-      const lang =
-        ((node.attrs as { language?: string | null } | undefined)?.language ?? "") || "";
-      const codeText = (node.content ?? [])
-        .map((c) => (c.type === "text" ? (c.text ?? "") : "\n"))
-        .join("");
-      return `\`\`\`${lang}\n${codeText}\n\`\`\``;
+      const lang = typeof node.attrs?.language === "string" ? node.attrs.language : "";
+      const text = (node.content ?? []).map((c) => c.text ?? "").join("");
+      return `${pad}\`\`\`${lang}\n${text}\n${pad}\`\`\``;
     }
     case "bulletList": {
       return (node.content ?? [])
-        .map((item) => serializeListItem(item, `${indent}- `, indentLevel + 1))
+        .map((item) => {
+          const text = (item.content ?? [])
+            .map((c) => serializeBlockNode(c, 0))
+            .filter((s): s is string => Boolean(s))
+            .join("\n");
+          return `${pad}- ${text}`;
+        })
         .join("\n");
     }
     case "orderedList": {
-      const start = Number(
-        (node.attrs as { start?: number } | undefined)?.start ?? 1,
-      );
+      const start = Number(node.attrs?.start ?? 1);
       return (node.content ?? [])
-        .map((item, idx) =>
-          serializeListItem(item, `${indent}${start + idx}. `, indentLevel + 1),
-        )
+        .map((item, idx) => {
+          const text = (item.content ?? [])
+            .map((c) => serializeBlockNode(c, 0))
+            .filter((s): s is string => Boolean(s))
+            .join("\n");
+          return `${pad}${start + idx}. ${text}`;
+        })
         .join("\n");
     }
-    case "listItem":
-      return serializeListItem(node, `${indent}- `, indentLevel + 1);
     case "horizontalRule":
-      return "---";
-    case "hardBreak":
-      return "  \n";
-    case "text":
-      return serializeTextNode(node);
-    case "doc":
-      return (node.content ?? [])
-        .map((child) => serializeBlockNode(child, indentLevel))
-        .join("\n\n");
+      return `${pad}---`;
+    default:
+      return serializeInlineNodes(node.content ?? []);
   }
-}
-
-function serializeListItem(
-  item: RichNode,
-  prefix: string,
-  childIndentLevel: number,
-): string {
-  const children = item.content ?? [];
-  if (children.length === 0) return prefix.trimEnd();
-  const lines = children.map((child, idx) => {
-    const rendered = serializeBlockNode(child, childIndentLevel);
-    return idx === 0 ? `${prefix}${rendered}` : `${"  ".repeat(childIndentLevel)}${rendered}`;
-  });
-  return lines.join("\n");
 }
 
 function serializeInlineNodes(nodes: RichNode[]): string {
   return nodes
-    .map((n) => {
-      if (n.type === "text") return serializeTextNode(n);
-      if (n.type === "hardBreak") return "  \n";
-      return serializeBlockNode(n, 0);
+    .map((node) => {
+      if (node.type === "hardBreak") return "  \n";
+      if (node.type !== "text") return serializeInlineNodes(node.content ?? []);
+      let out = node.text ?? "";
+      for (const mark of node.marks ?? []) {
+        switch (mark.type) {
+          case "code":
+            out = `\`${out.replace(/`/g, "\\`")}\``;
+            break;
+          case "bold":
+            out = `**${out}**`;
+            break;
+          case "italic":
+            out = `*${out}*`;
+            break;
+          case "strike":
+            out = `~~${out}~~`;
+            break;
+          case "underline":
+            out = `__${out}__`;
+            break;
+          case "highlight":
+            out = `==${out}==`;
+            break;
+          case "link":
+            out = `[${out}](${mark.attrs.href})`;
+            break;
+          case "textStyle":
+            break;
+        }
+      }
+      return out;
     })
     .join("");
 }
 
-function serializeTextNode(node: RichNode): string {
-  let out = node.text ?? "";
-  if (!out) return "";
-  const marks = node.marks ?? [];
-  // Code mark takes innermost precedence without nested markdown escaping
-  const hasCode = marks.some((m) => m.type === "code");
-  if (hasCode) {
-    out = out.includes("`") ? `\`\` ${out} \`\`` : `\`${out}\``;
-  }
-  for (const mark of marks) {
-    switch (mark.type) {
-      case "bold":
-        out = `**${out}**`;
-        break;
-      case "italic":
-        out = `*${out}*`;
-        break;
-      case "strike":
-        out = `~~${out}~~`;
-        break;
-      case "underline":
-        // Clean GFM-safe emphasis preservation without raw HTML tags!
-        if (!marks.some((m) => m.type === "italic")) {
-          out = `_${out}_`;
-        }
-        break;
-      case "link": {
-        const safeHref = sanitizeLinkHref(mark.attrs.href);
-        if (safeHref) {
-          out = `[${out}](${safeHref})`;
-        }
-        break;
-      }
-      case "code":
-      case "highlight":
-      case "textStyle":
-        break;
-    }
-  }
-  return out;
-}
-
+/**
+ * Iteratively extracts plain text from a validated RichDocJson AST for titles, search queries, and empty checks.
+ */
 export function extractPlainTextFromRichDoc(doc: RichDocJson): string {
-  const out: string[] = [];
-  const walk = (node: RichNode) => {
-    if (node.type === "text" && node.text) {
-      out.push(node.text);
+  const chunks: string[] = [];
+  const stack: RichNode[] = [...doc.content].reverse();
+
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.type === "text" && typeof node.text === "string") {
+      chunks.push(node.text);
     } else if (node.type === "hardBreak") {
-      out.push("\n");
-    }
-    if (node.content) {
-      for (const child of node.content) {
-        walk(child);
+      chunks.push("\n");
+    } else if (Array.isArray(node.content) && node.content.length > 0) {
+      if (chunks.length > 0 && node.type !== "listItem") {
+        chunks.push(" ");
       }
-      if (
-        node.type === "paragraph" ||
-        node.type === "heading" ||
-        node.type === "listItem" ||
-        node.type === "codeBlock"
-      ) {
-        out.push("\n");
+      for (let i = node.content.length - 1; i >= 0; i -= 1) {
+        stack.push(node.content[i]!);
       }
     }
-  };
-  walk(doc);
-  return out.join("").trim();
+  }
+
+  return chunks.join("").replace(/\s+/g, " ").trim();
 }
 
+/**
+ * Helper to create a clean RichDocJson from plain text lines (useful for tests & programmatic sends).
+ */
 export function plainTextToRichDoc(text: string): RichDocJson {
-  const trimmed = text.trim();
-  if (!trimmed) {
+  const paragraphs = text.split(/\n{2,}/).filter((p) => p.length > 0);
+  if (paragraphs.length === 0) {
     return RichDocJsonSchema.parse({ type: "doc", content: [] });
   }
-  const paragraphs = trimmed.split(/\n{2,}/).map((para) => {
-    const lines = para.split("\n");
-    const content: RichNode[] = [];
-    lines.forEach((line, idx) => {
-      if (idx > 0) content.push({ type: "hardBreak" });
-      if (line.length > 0) content.push({ type: "text", text: line });
-    });
-    return content.length > 0
-      ? { type: "paragraph" as const, content }
-      : { type: "paragraph" as const };
+  return RichDocJsonSchema.parse({
+    type: "doc",
+    content: paragraphs.map((p) => ({
+      type: "paragraph",
+      content: [{ type: "text", text: p }],
+    })),
   });
-  return RichDocJsonSchema.parse({ type: "doc", content: paragraphs });
 }

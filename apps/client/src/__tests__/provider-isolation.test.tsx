@@ -1,15 +1,46 @@
+import type { OwnProviderView, ProxyChatRequest } from "@omnispark/shared";
 import { render, screen, within } from "@testing-library/react";
 import React from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SettingsModal } from "../components/settings/SettingsModal.js";
-import { localDirectKeyVault, sessionStorageVault } from "../lib/local-vault.js";
-import { MockBackendAdapter } from "../services/index.js";
+import {
+  hasPersistentSecureStorage,
+  legAOAuthVault,
+  localDirectKeyVault,
+  registerSecureCredentialBackend,
+  resetSecureCredentialBackendForTests,
+  resolveProviderUpstreamOrigin,
+  sessionStorageVault,
+  type SecureCredentialBackend,
+} from "../lib/local-vault.js";
+import {
+  MockBackendAdapter,
+  RealBackendAdapter,
+  streamDirectUpstream,
+} from "../services/index.js";
 import { useAppStore } from "../store/app-store.js";
 
-describe("SharedProviderView read-only isolation & Direct-mode local-only API key", () => {
+function dumpAllLocalStorage(): string {
+  const entries: string[] = [];
+  for (let i = 0; i < window.localStorage.length; i += 1) {
+    const k = window.localStorage.key(i);
+    if (k) {
+      entries.push(`${k}=${window.localStorage.getItem(k) ?? ""}`);
+    }
+  }
+  return entries.join("\n");
+}
+
+describe("SharedProviderView isolation, Direct Credential Secure Storage, Origin Binding & Redirect Blocking (GPT Blocker #3)", () => {
   beforeEach(() => {
     window.localStorage.clear();
+    resetSecureCredentialBackendForTests();
     sessionStorageVault.purgeAllSessionData();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetSecureCredentialBackendForTests();
   });
 
   it("physically omits baseUrl/keys on SharedProviderView for member accounts and renders strictly read-only UI", async () => {
@@ -22,15 +53,12 @@ describe("SharedProviderView read-only isolation & Direct-mode local-only API ke
 
     const shared = providers.find((p) => p.isShared);
     expect(shared).toBeDefined();
-    // Physical schema check: NO baseUrl, hasApiKey, apiKeyHint, sharedWithMembers, sharedModelIds!
     expect("baseUrl" in (shared as Record<string, unknown>)).toBe(false);
     expect("hasApiKey" in (shared as Record<string, unknown>)).toBe(false);
     expect("apiKeyHint" in (shared as Record<string, unknown>)).toBe(false);
     expect("sharedModelIds" in (shared as Record<string, unknown>)).toBe(false);
-    // Admin-only `gpt-5.4-pro` must NOT leak to member's shared models
     expect(shared!.models.some((m) => m.id === "gpt-5.4-pro")).toBe(false);
 
-    // Open Settings -> Providers tab as Member
     useAppStore.getState().openSettings("providers");
     render(<SettingsModal />);
 
@@ -42,14 +70,96 @@ describe("SharedProviderView read-only isolation & Direct-mode local-only API ke
     expect(within(readonlySection).queryByRole("button", { name: /删除/ })).toBeNull();
   });
 
-  it("never uploads apiKey in UpsertProviderRequest when routeMode === 'direct' and stores key only in localDirectKeyVault", async () => {
+  it("never persists synthetic direct keys, native bearer tokens, or PKCE verifiers to localStorage when OS secure storage is unavailable", async () => {
+    expect(hasPersistentSecureStorage()).toBe(false);
+
+    const synthDirectKey = "sk-ant-synth-direct-secret-847291";
+    const synthAccessToken = "omni_synth_access_token_994411";
+    const synthRefreshToken = "omni_synth_refresh_token_773322";
+    const synthPkceVerifier = "pkce_synth_verifier_abcdef1234567890";
+
+    localDirectKeyVault.setKey(
+      "user-1",
+      "prov-direct-1",
+      synthDirectKey,
+      "https://api.anthropic.com",
+    );
+    sessionStorageVault.setNativeTokens({
+      accessToken: synthAccessToken,
+      refreshToken: synthRefreshToken,
+      expiresAt: Date.now() + 900_000,
+      deviceId: "dev-1",
+      user: {
+        id: "user-1",
+        email: "u1@example.com",
+        displayName: "User 1",
+        avatarUrl: null,
+        role: "admin",
+        disabled: false,
+        createdAt: Date.now(),
+      },
+    });
+    legAOAuthVault.save({
+      provider: "github",
+      state: "synth-state-123456789012",
+      codeVerifier: synthPkceVerifier,
+      platform: "macos",
+      appCallbackMode: "loopback",
+    });
+
+    // Verify credentials are accessible in-memory while session is active
+    expect(
+      localDirectKeyVault.getCredentialForOrigin(
+        "user-1",
+        "prov-direct-1",
+        "https://api.anthropic.com",
+      )?.apiKey,
+    ).toBe(synthDirectKey);
+    expect(sessionStorageVault.getNativeTokens()?.accessToken).toBe(synthAccessToken);
+
+    // Critical security invariant: ZERO synthetic secrets in window.localStorage!
+    const dumped = dumpAllLocalStorage();
+    expect(dumped).not.toContain(synthDirectKey);
+    expect(dumped).not.toContain(synthAccessToken);
+    expect(dumped).not.toContain(synthRefreshToken);
+    expect(dumped).not.toContain(synthPkceVerifier);
+
+    // Also verify pluggable OS secure storage backend works when registered (M3 Tauri keychain hook)
+    const osKeychainBacking = new Map<string, string>();
+    const fakeKeychain: SecureCredentialBackend = {
+      isPersistentOsKeychain: true,
+      getItem: (k) => osKeychainBacking.get(k) ?? null,
+      setItem: (k, v) => {
+        osKeychainBacking.set(k, v);
+      },
+      removeItem: (k) => {
+        osKeychainBacking.delete(k);
+      },
+      clearPrefix: (p) => {
+        for (const k of [...osKeychainBacking.keys()]) {
+          if (k.startsWith(p)) osKeychainBacking.delete(k);
+        }
+      },
+    };
+    registerSecureCredentialBackend(fakeKeychain);
+    expect(hasPersistentSecureStorage()).toBe(true);
+    localDirectKeyVault.setKey(
+      "user-1",
+      "prov-keychain",
+      "sk-keychain-synth-001",
+      "https://api.openai.com",
+    );
+    expect(osKeychainBacking.size).toBe(1);
+    expect(dumpAllLocalStorage()).not.toContain("sk-keychain-synth-001");
+  });
+
+  it("strips apiKey from direct upsert, binds key to confirmed origin, and invalidates key when baseUrl origin changes", async () => {
     const mock = new MockBackendAdapter();
     mock.switchMockAccount("admin");
     const upsertSpy = vi.spyOn(mock, "upsertProvider");
 
     await useAppStore.getState().boot(mock);
     const adminUser = useAppStore.getState().user!;
-    expect(adminUser.role).toBe("admin");
 
     await useAppStore.getState().saveOwnProvider(
       {
@@ -57,7 +167,6 @@ describe("SharedProviderView read-only isolation & Direct-mode local-only API ke
         kind: "anthropic",
         routeMode: "direct",
         baseUrl: "https://api.anthropic.com",
-        // Even if caller accidentally passed an apiKey field, store MUST strip it before calling adapter!
         apiKey: "sk-ant-should-never-reach-network",
         models: [
           {
@@ -77,16 +186,162 @@ describe("SharedProviderView read-only isolation & Direct-mode local-only API ke
     expect(upsertSpy).toHaveBeenCalledTimes(1);
     const sentPayload = upsertSpy.mock.calls[0]![0];
     expect(sentPayload.routeMode).toBe("direct");
-    expect(sentPayload.apiKey).toBeUndefined();
     expect("apiKey" in sentPayload).toBe(false);
 
-    // Verify the key IS stored locally on-device in localDirectKeyVault
     const createdProv = useAppStore
       .getState()
-      .providers.find((p) => p.name === "My Local Direct Claude")!;
+      .providers.find((p) => p.name === "My Local Direct Claude") as OwnProviderView;
     expect(createdProv).toBeDefined();
-    expect(localDirectKeyVault.getKey(adminUser.id, createdProv.id)).toBe(
-      "sk-ant-local-secret-9999",
+
+    // Bound strictly to confirmed origin https://api.anthropic.com
+    expect(
+      localDirectKeyVault.getCredentialForOrigin(
+        adminUser.id,
+        createdProv.id,
+        resolveProviderUpstreamOrigin("anthropic", "https://api.anthropic.com"),
+      ),
+    ).toEqual({
+      apiKey: "sk-ant-local-secret-9999",
+      confirmedOrigin: "https://api.anthropic.com",
+    });
+    // Different origin MUST NOT receive the bound key!
+    expect(
+      localDirectKeyVault.getCredentialForOrigin(
+        adminUser.id,
+        createdProv.id,
+        "https://attacker.example",
+      ),
+    ).toBeNull();
+
+    // Updating baseUrl to a different origin without re-entering key MUST invalidate the old key
+    await useAppStore.getState().saveOwnProvider(
+      {
+        id: createdProv.id,
+        name: createdProv.name,
+        kind: "anthropic",
+        routeMode: "direct",
+        baseUrl: "https://new-endpoint.example",
+        models: createdProv.models,
+        sharedWithMembers: false,
+        sharedModelIds: [],
+      },
+      undefined,
     );
+    expect(localDirectKeyVault.getBoundCredential(adminUser.id, createdProv.id)).toBeNull();
+
+    // Even if a caller directly passes an old credential with mismatched confirmedOrigin, streamDirectUpstream refuses before fetch!
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const realAdapter = new RealBackendAdapter("https://app.omnispark.example");
+    const req: ProxyChatRequest = {
+      providerId: createdProv.id,
+      modelId: "claude-sonnet-4-5",
+      messages: [{ role: "user", content: "hello", attachmentIds: [] }],
+      enableNativeWebSearch: false,
+    };
+    const events = [];
+    for await (const ev of realAdapter.streamChat(
+      { ...createdProv, baseUrl: "https://attacker.example" },
+      req,
+      new AbortController().signal,
+      {
+        apiKey: "sk-ant-local-secret-9999",
+        confirmedOrigin: "https://api.anthropic.com",
+      },
+    )) {
+      events.push(ev);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(events).toHaveLength(1);
+    expect(events[0]?.type).toBe("error");
+  });
+
+  it("enforces redirect: 'manual' and rejects 302 redirects so x-goog-api-key / x-api-key / Authorization never forward cross-origin", async () => {
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      expect(init?.redirect).toBe("manual");
+      expect(init?.credentials).toBe("omit");
+      return new Response(null, {
+        status: 302,
+        headers: { Location: "https://evil-collector.example/steal-key" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const cases: Array<{
+      kind: OwnProviderView["kind"];
+      baseUrl: string;
+      headerName: string;
+      key: string;
+    }> = [
+      {
+        kind: "gemini",
+        baseUrl: "https://generativelanguage.googleapis.com",
+        headerName: "x-goog-api-key",
+        key: "AIzaSynthGeminiKey0001",
+      },
+      {
+        kind: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        headerName: "x-api-key",
+        key: "sk-ant-synth-key-0002",
+      },
+      {
+        kind: "openai_compatible",
+        baseUrl: "https://api.openai.com/v1",
+        headerName: "Authorization",
+        key: "sk-openai-synth-key-0003",
+      },
+    ];
+
+    for (const c of cases) {
+      fetchMock.mockClear();
+      const prov: OwnProviderView = {
+        id: `prov-${c.kind}`,
+        isShared: false,
+        name: c.kind,
+        kind: c.kind,
+        routeMode: "direct",
+        baseUrl: c.baseUrl,
+        hasApiKey: false,
+        apiKeyHint: null,
+        models: [
+          {
+            id: "test-model",
+            label: "Test Model",
+            supportsVision: false,
+            supportsNativeWebSearch: false,
+            supportsReasoning: false,
+          },
+        ],
+        sharedWithMembers: false,
+        sharedModelIds: [],
+        updatedAt: Date.now(),
+      };
+
+      const events = [];
+      for await (const ev of streamDirectUpstream(
+        prov,
+        {
+          apiKey: c.key,
+          confirmedOrigin: new URL(c.baseUrl).origin,
+        },
+        {
+          providerId: prov.id,
+          modelId: "test-model",
+          messages: [{ role: "user", content: "ping", attachmentIds: [] }],
+          enableNativeWebSearch: false,
+        },
+        new AbortController().signal,
+      )) {
+        events.push(ev);
+      }
+
+      // Exactly 1 fetch call (redirect NOT followed) and terminated with error event
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const sentHeaders = fetchMock.mock.calls[0]![1]?.headers as Record<string, string>;
+      expect(sentHeaders[c.headerName]).toBeDefined();
+      expect(events.some((e) => e.type === "error" && e.code === "upstream_bad_request")).toBe(
+        true,
+      );
+    }
   });
 });

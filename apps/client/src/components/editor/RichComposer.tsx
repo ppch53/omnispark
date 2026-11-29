@@ -154,8 +154,10 @@ export const RichComposer: React.FC = () => {
       },
     },
     onUpdate({ editor: ed }) {
+      const uid = useAppStore.getState().user?.id;
+      if (!uid) return;
       const key = activeConversationId ?? "__new__";
-      sessionStorageVault.setDraft(key, ed.getText());
+      sessionStorageVault.setDraft(uid, key, ed.getText());
     },
   });
 

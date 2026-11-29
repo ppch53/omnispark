@@ -484,25 +484,31 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     provider: ProviderView,
     req: ProxyChatRequest,
     signal: AbortSignal,
-    localDirectApiKey?: string | null,
+    localDirectCredential?: { apiKey: string; confirmedOrigin: string } | null,
   ): AsyncGenerator<NormalizedSseEvent, void, unknown> {
     const validReq = ProxyChatRequestSchema.parse(req);
 
     if (!provider.isShared && provider.routeMode === "direct") {
-      if (!localDirectApiKey) {
+      if (!localDirectCredential) {
         yield {
           type: "error",
           code: "upstream_auth",
-          message: "该直连渠道尚未在本机配置 API Key，请先在「设置 → 渠道管理」录入",
+          message:
+            "该直连渠道尚未在本机为当前地址确认 API Key，请先在「设置 → 渠道管理」录入",
           retryable: false,
         };
         return;
       }
-      yield* streamDirectUpstream(provider, localDirectApiKey, validReq, signal);
+      yield* streamDirectUpstream(
+        provider,
+        localDirectCredential,
+        validReq,
+        signal,
+      );
       return;
     }
 
-    const resp = await fetch(this.resolveUrl("/api/chat/stream"), {
+    const resp = await fetch(this.resolveUrl("/api/proxy/chat/completions"), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -774,6 +780,7 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       };
 
       ws.onmessage = (ev) => {
+        if (disposed) return;
         try {
           const raw: unknown = JSON.parse(String(ev.data));
           const frame = WsServerFrameSchema.parse(raw);
@@ -799,15 +806,14 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       ws.onclose = (ev) => {
         clearTimeout(authDeadline);
         clearTimers();
+        if (disposed) return;
         if (ev.code === WS_CLOSE_CODES.REVOKED) {
           disposed = true;
           callbacks.onStatusChange?.("revoked");
           return;
         }
         callbacks.onStatusChange?.("disconnected");
-        if (!disposed) {
-          scheduleReconnect();
-        }
+        scheduleReconnect();
       };
 
       ws.onerror = () => {

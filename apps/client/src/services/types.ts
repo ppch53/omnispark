@@ -118,7 +118,7 @@ export interface OmniSparkBackendAdapter {
     provider: ProviderView,
     req: ProxyChatRequest,
     signal: AbortSignal,
-    localDirectApiKey?: string | null,
+    localDirectCredential?: { apiKey: string; confirmedOrigin: string } | null,
   ): AsyncGenerator<NormalizedSseEvent, void, unknown>;
   searchWeb(req: WebSearchRequest): Promise<WebSearchResponse>;
 

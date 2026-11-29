@@ -1,11 +1,23 @@
-import type { AuthTokenResponse, Platform, WebSessionResponse } from "@omnispark/shared";
+import {
+  SafeHttpUrlSchema,
+  type AuthTokenResponse,
+  type Platform,
+  type ProviderKind,
+  type WebSessionResponse,
+} from "@omnispark/shared";
 
-const DIRECT_KEYS_STORAGE_KEY = "omnispark.local_direct_keys.v1";
-const OAUTH_LEG_A_STORAGE_KEY = "omnispark.oauth_leg_a.v1";
-const NATIVE_TOKENS_STORAGE_KEY = "omnispark.native_tokens.v1";
-const WEB_SESSION_STORAGE_KEY = "omnispark.web_session.v1";
-const SYNC_CACHE_STORAGE_KEY = "omnispark.sync_cache.v1";
-const DRAFTS_STORAGE_KEY = "omnispark.composer_drafts.v1";
+const SYNC_CACHE_PREFIX = "omnispark.sync_cache.v2.";
+const DRAFTS_PREFIX = "omnispark.composer_drafts.v2.";
+
+// Legacy v1 keys that must never hold plaintext secrets — proactively wiped on purge
+const LEGACY_KEYS_TO_SCRUB = [
+  "omnispark.local_direct_keys.v1",
+  "omnispark.oauth_leg_a.v1",
+  "omnispark.native_tokens.v1",
+  "omnispark.web_session.v1",
+  "omnispark.sync_cache.v1",
+  "omnispark.composer_drafts.v1",
+] as const;
 
 const LEG_A_TTL_MS = 10 * 60 * 1000;
 
@@ -19,7 +31,70 @@ export interface PendingLegAOAuthState {
   expiresAt: number;
 }
 
-function safeGetStorage(): Storage | null {
+export interface BoundDirectCredential {
+  apiKey: string;
+  /** Exact upstream origin (e.g. https://api.openai.com) explicitly confirmed when the key was entered */
+  confirmedOrigin: string;
+}
+
+/**
+ * Pluggable OS Keychain / Keystore adapter (wired in M3 Tauri native builds).
+ * Security invariant (CONTRACT §1.2 & GPT Blocker #3):
+ * - When no OS secure store is registered (e.g. Web builds), real credentials (direct API keys,
+ *   native bearer tokens, PKCE verifiers) are held STRICTLY IN MEMORY and NEVER persisted to
+ *   `localStorage` or `sessionStorage`.
+ */
+export interface SecureCredentialBackend {
+  readonly isPersistentOsKeychain: boolean;
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+  clearPrefix(prefix: string): void;
+}
+
+class EphemeralMemoryCredentialBackend implements SecureCredentialBackend {
+  readonly isPersistentOsKeychain = false;
+  private readonly store = new Map<string, string>();
+
+  getItem(key: string): string | null {
+    return this.store.get(key) ?? null;
+  }
+
+  setItem(key: string, value: string): void {
+    this.store.set(key, value);
+  }
+
+  removeItem(key: string): void {
+    this.store.delete(key);
+  }
+
+  clearPrefix(prefix: string): void {
+    for (const k of [...this.store.keys()]) {
+      if (k.startsWith(prefix)) {
+        this.store.delete(k);
+      }
+    }
+  }
+}
+
+let activeSecureBackend: SecureCredentialBackend =
+  new EphemeralMemoryCredentialBackend();
+
+export function registerSecureCredentialBackend(
+  backend: SecureCredentialBackend,
+): void {
+  activeSecureBackend = backend;
+}
+
+export function resetSecureCredentialBackendForTests(): void {
+  activeSecureBackend = new EphemeralMemoryCredentialBackend();
+}
+
+export function hasPersistentSecureStorage(): boolean {
+  return activeSecureBackend.isPersistentOsKeychain;
+}
+
+function safeGetNonSecretStorage(): Storage | null {
   try {
     return typeof window !== "undefined" ? window.localStorage : null;
   } catch {
@@ -27,8 +102,8 @@ function safeGetStorage(): Storage | null {
   }
 }
 
-function readJson<T>(key: string, fallback: T): T {
-  const storage = safeGetStorage();
+function readNonSecretJson<T>(key: string, fallback: T): T {
+  const storage = safeGetNonSecretStorage();
   if (!storage) return fallback;
   try {
     const raw = storage.getItem(key);
@@ -38,8 +113,8 @@ function readJson<T>(key: string, fallback: T): T {
   }
 }
 
-function writeJson(key: string, value: unknown): void {
-  const storage = safeGetStorage();
+function writeNonSecretJson(key: string, value: unknown): void {
+  const storage = safeGetNonSecretStorage();
   if (!storage) return;
   try {
     storage.setItem(key, JSON.stringify(value));
@@ -48,78 +123,229 @@ function writeJson(key: string, value: unknown): void {
   }
 }
 
+function scrubLegacyAndSecretKeysFromLocalStorage(): void {
+  const storage = safeGetNonSecretStorage();
+  if (!storage) return;
+  try {
+    for (const legacyKey of LEGACY_KEYS_TO_SCRUB) {
+      storage.removeItem(legacyKey);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function defaultDirectBaseUrl(kind: ProviderKind): string {
+  switch (kind) {
+    case "gemini":
+      return "https://generativelanguage.googleapis.com";
+    case "anthropic":
+      return "https://api.anthropic.com";
+    case "openrouter":
+      return "https://openrouter.ai/api/v1";
+    case "openai_compatible":
+      return "https://api.openai.com/v1";
+  }
+}
+
 /**
- * Local-only vault for `routeMode === 'direct'` provider API keys (CONTRACT §1.2 & §3.1).
- * Keys stored here NEVER leave the client to the OmniSpark backend.
+ * Resolves and validates the canonical origin (`scheme://host[:port]`) for a direct upstream URL.
+ * Rejects malformed URLs, non-http(s) protocols, and embedded credentials.
+ */
+export function resolveProviderUpstreamOrigin(
+  kind: ProviderKind,
+  baseUrl: string | null | undefined,
+): string | null {
+  const candidate = (baseUrl?.trim() || defaultDirectBaseUrl(kind)).replace(
+    /\/+$/,
+    "",
+  );
+  const parsed = SafeHttpUrlSchema.safeParse(candidate);
+  if (!parsed.success) return null;
+  try {
+    return new URL(parsed.data).origin;
+  } catch {
+    return null;
+  }
+}
+
+/* ======================== 1. Origin-Bound Direct API Key Vault ======================== */
+
+const DIRECT_KEY_PREFIX = "direct_key:";
+
+function directKeySlot(userId: string, providerId: string): string {
+  return `${DIRECT_KEY_PREFIX}${userId}:${providerId}`;
+}
+
+/**
+ * Local-only vault for `routeMode === 'direct'` provider API keys (CONTRACT §1.2 & §3.1):
+ * - Keys are bound to `(userId, providerId, confirmedOrigin)` and NEVER uploaded to OmniSpark server.
+ * - Persisted ONLY via OS Keychain/Keystore when available; otherwise kept strictly in JS memory
+ *   (NEVER written to `localStorage`).
+ * - Changing a provider's `baseUrl` origin invalidates reuse of the previous key until re-confirmed.
  */
 export const localDirectKeyVault = {
-  getKey(userId: string, providerId: string): string | null {
-    const map = readJson<Record<string, string>>(DIRECT_KEYS_STORAGE_KEY, {});
-    return map[`${userId}:${providerId}`] ?? null;
+  getBoundCredential(
+    userId: string,
+    providerId: string,
+  ): BoundDirectCredential | null {
+    const raw = activeSecureBackend.getItem(directKeySlot(userId, providerId));
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as Partial<BoundDirectCredential>;
+      if (
+        typeof parsed.apiKey === "string" &&
+        parsed.apiKey.length > 0 &&
+        typeof parsed.confirmedOrigin === "string" &&
+        parsed.confirmedOrigin.length > 0
+      ) {
+        return {
+          apiKey: parsed.apiKey,
+          confirmedOrigin: parsed.confirmedOrigin,
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
   },
 
-  setKey(userId: string, providerId: string, apiKey: string): void {
-    const trimmed = apiKey.trim();
-    const map = readJson<Record<string, string>>(DIRECT_KEYS_STORAGE_KEY, {});
-    if (!trimmed) {
-      delete map[`${userId}:${providerId}`];
-    } else {
-      map[`${userId}:${providerId}`] = trimmed;
+  /**
+   * Returns the bound credential ONLY if its `confirmedOrigin` strictly matches `expectedOrigin`.
+   */
+  getCredentialForOrigin(
+    userId: string,
+    providerId: string,
+    expectedOrigin: string | null,
+  ): BoundDirectCredential | null {
+    if (!expectedOrigin) return null;
+    const bound = this.getBoundCredential(userId, providerId);
+    if (!bound) return null;
+    if (bound.confirmedOrigin !== expectedOrigin) {
+      return null;
     }
-    writeJson(DIRECT_KEYS_STORAGE_KEY, map);
+    return bound;
+  },
+
+  getKey(
+    userId: string,
+    providerId: string,
+    expectedOrigin?: string | null,
+  ): string | null {
+    if (expectedOrigin !== undefined) {
+      return (
+        this.getCredentialForOrigin(userId, providerId, expectedOrigin)
+          ?.apiKey ?? null
+      );
+    }
+    return this.getBoundCredential(userId, providerId)?.apiKey ?? null;
+  },
+
+  setKey(
+    userId: string,
+    providerId: string,
+    apiKey: string,
+    confirmedOrigin: string,
+  ): void {
+    const trimmed = apiKey.trim();
+    const slot = directKeySlot(userId, providerId);
+    if (!trimmed) {
+      activeSecureBackend.removeItem(slot);
+      return;
+    }
+    const record: BoundDirectCredential = {
+      apiKey: trimmed,
+      confirmedOrigin,
+    };
+    activeSecureBackend.setItem(slot, JSON.stringify(record));
+  },
+
+  /**
+   * Invalidates stored key if the provider's upstream origin changed without explicit re-entry.
+   */
+  invalidateIfOriginChanged(
+    userId: string,
+    providerId: string,
+    nextOrigin: string | null,
+  ): boolean {
+    const existing = this.getBoundCredential(userId, providerId);
+    if (!existing) return false;
+    if (!nextOrigin || existing.confirmedOrigin !== nextOrigin) {
+      this.removeKey(userId, providerId);
+      return true;
+    }
+    return false;
   },
 
   removeKey(userId: string, providerId: string): void {
-    const map = readJson<Record<string, string>>(DIRECT_KEYS_STORAGE_KEY, {});
-    delete map[`${userId}:${providerId}`];
-    writeJson(DIRECT_KEYS_STORAGE_KEY, map);
+    activeSecureBackend.removeItem(directKeySlot(userId, providerId));
   },
 
-  hasKey(userId: string, providerId: string): boolean {
-    return Boolean(this.getKey(userId, providerId));
+  hasKey(
+    userId: string,
+    providerId: string,
+    expectedOrigin?: string | null,
+  ): boolean {
+    return Boolean(this.getKey(userId, providerId, expectedOrigin));
   },
 
-  getKeyHint(userId: string, providerId: string): string | null {
-    const k = this.getKey(userId, providerId);
+  getKeyHint(
+    userId: string,
+    providerId: string,
+    expectedOrigin?: string | null,
+  ): string | null {
+    const k = this.getKey(userId, providerId, expectedOrigin);
     if (!k) return null;
     if (k.length <= 8) return "••••";
     return `${k.slice(0, 4)}…${k.slice(-4)}`;
   },
+
+  clearForUser(userId: string): void {
+    activeSecureBackend.clearPrefix(`${DIRECT_KEY_PREFIX}${userId}:`);
+  },
+
+  clearAll(): void {
+    activeSecureBackend.clearPrefix(DIRECT_KEY_PREFIX);
+  },
 };
 
-/**
- * Leg A OAuth PKCE state (10-minute strict TTL, single consumption).
- */
+/* ======================== 2. Leg A OAuth PKCE Vault (Never localStorage) ======================== */
+
+const OAUTH_LEG_A_SLOT = "oauth_leg_a:pending";
+
 export const legAOAuthVault = {
-  save(entry: Omit<PendingLegAOAuthState, "createdAt" | "expiresAt">): PendingLegAOAuthState {
+  save(
+    entry: Omit<PendingLegAOAuthState, "createdAt" | "expiresAt">,
+  ): PendingLegAOAuthState {
     const now = Date.now();
     const record: PendingLegAOAuthState = {
       ...entry,
       createdAt: now,
       expiresAt: now + LEG_A_TTL_MS,
     };
-    writeJson(OAUTH_LEG_A_STORAGE_KEY, record);
+    activeSecureBackend.setItem(OAUTH_LEG_A_SLOT, JSON.stringify(record));
     return record;
   },
 
   consumeMatching(state: string): PendingLegAOAuthState | null {
-    const storage = safeGetStorage();
-    const record = readJson<PendingLegAOAuthState | null>(OAUTH_LEG_A_STORAGE_KEY, null);
-    storage?.removeItem(OAUTH_LEG_A_STORAGE_KEY);
-    if (!record) return null;
-    if (Date.now() > record.expiresAt) return null;
-    if (record.state !== state) return null;
-    return record;
+    const raw = activeSecureBackend.getItem(OAUTH_LEG_A_SLOT);
+    activeSecureBackend.removeItem(OAUTH_LEG_A_SLOT);
+    if (!raw) return null;
+    try {
+      const record = JSON.parse(raw) as PendingLegAOAuthState;
+      if (Date.now() > record.expiresAt) return null;
+      if (record.state !== state) return null;
+      return record;
+    } catch {
+      return null;
+    }
   },
 
   clear(): void {
-    safeGetStorage()?.removeItem(OAUTH_LEG_A_STORAGE_KEY);
+    activeSecureBackend.removeItem(OAUTH_LEG_A_SLOT);
   },
 };
 
-/**
- * Generates S256 PKCE verifier & challenge using Web Crypto API.
- */
 export async function generatePkcePair(): Promise<{
   codeVerifier: string;
   codeChallenge: string;
@@ -146,61 +372,136 @@ function toBase64Url(bytes: Uint8Array): string {
   for (const b of bytes) {
     binary += String.fromCharCode(b);
   }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return btoa(binary)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+
+/* ======================== 3. Per-User Isolated Session & Sync Cache ======================== */
+
+const NATIVE_TOKENS_SLOT = "session:native_tokens";
+let inMemoryWebSession: WebSessionResponse | null = null;
+
+interface OwnedSyncCacheEnvelope<T> {
+  ownerUserId: string;
+  snapshot: T;
+}
+
+function syncCacheKey(userId: string): string {
+  return `${SYNC_CACHE_PREFIX}${encodeURIComponent(userId)}`;
+}
+
+function draftsCacheKey(userId: string): string {
+  return `${DRAFTS_PREFIX}${encodeURIComponent(userId)}`;
 }
 
 export const sessionStorageVault = {
   getNativeTokens(): AuthTokenResponse | null {
-    return readJson<AuthTokenResponse | null>(NATIVE_TOKENS_STORAGE_KEY, null);
+    const raw = activeSecureBackend.getItem(NATIVE_TOKENS_SLOT);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as AuthTokenResponse;
+    } catch {
+      return null;
+    }
   },
+
   setNativeTokens(tokens: AuthTokenResponse | null): void {
-    const storage = safeGetStorage();
-    if (!storage) return;
-    if (!tokens) storage.removeItem(NATIVE_TOKENS_STORAGE_KEY);
-    else writeJson(NATIVE_TOKENS_STORAGE_KEY, tokens);
+    if (!tokens) {
+      activeSecureBackend.removeItem(NATIVE_TOKENS_SLOT);
+    } else {
+      activeSecureBackend.setItem(NATIVE_TOKENS_SLOT, JSON.stringify(tokens));
+    }
   },
 
   getWebSession(): WebSessionResponse | null {
-    return readJson<WebSessionResponse | null>(WEB_SESSION_STORAGE_KEY, null);
+    return inMemoryWebSession;
   },
+
   setWebSession(session: WebSessionResponse | null): void {
-    const storage = safeGetStorage();
-    if (!storage) return;
-    if (!session) storage.removeItem(WEB_SESSION_STORAGE_KEY);
-    else writeJson(WEB_SESSION_STORAGE_KEY, session);
-  },
-
-  getSyncSnapshot<T>(): T | null {
-    return readJson<T | null>(SYNC_CACHE_STORAGE_KEY, null);
-  },
-  setSyncSnapshot(snapshot: unknown): void {
-    const storage = safeGetStorage();
-    if (!storage) return;
-    if (snapshot === null) storage.removeItem(SYNC_CACHE_STORAGE_KEY);
-    else writeJson(SYNC_CACHE_STORAGE_KEY, snapshot);
-  },
-
-  getDrafts(): Record<string, string> {
-    return readJson<Record<string, string>>(DRAFTS_STORAGE_KEY, {});
-  },
-  setDraft(conversationKey: string, text: string): void {
-    const drafts = this.getDrafts();
-    if (!text.trim()) delete drafts[conversationKey];
-    else drafts[conversationKey] = text;
-    writeJson(DRAFTS_STORAGE_KEY, drafts);
+    inMemoryWebSession = session;
   },
 
   /**
-   * Completely wipes local session tokens, sync cache, offline push queue, PKCE state, and unsent drafts
-   * on logout, account switch, or device revocation (Handoff §4.1).
+   * Reads user-isolated sync snapshot ONLY if stored owner matches `userId`.
    */
-  purgeAllSessionData(): void {
-    const storage = safeGetStorage();
+  getSyncSnapshot<T>(userId: string): T | null {
+    if (!userId) return null;
+    const envelope = readNonSecretJson<OwnedSyncCacheEnvelope<T> | null>(
+      syncCacheKey(userId),
+      null,
+    );
+    if (!envelope || envelope.ownerUserId !== userId) {
+      return null;
+    }
+    return envelope.snapshot;
+  },
+
+  setSyncSnapshot(userId: string, snapshot: unknown): void {
+    if (!userId) return;
+    const storage = safeGetNonSecretStorage();
     if (!storage) return;
-    storage.removeItem(NATIVE_TOKENS_STORAGE_KEY);
-    storage.removeItem(WEB_SESSION_STORAGE_KEY);
-    storage.removeItem(SYNC_CACHE_STORAGE_KEY);
-    storage.removeItem(DRAFTS_STORAGE_KEY);
-    storage.removeItem(OAUTH_LEG_A_STORAGE_KEY);
+    const key = syncCacheKey(userId);
+    if (snapshot === null) {
+      storage.removeItem(key);
+    } else {
+      const envelope: OwnedSyncCacheEnvelope<unknown> = {
+        ownerUserId: userId,
+        snapshot,
+      };
+      writeNonSecretJson(key, envelope);
+    }
+  },
+
+  getDrafts(userId: string): Record<string, string> {
+    if (!userId) return {};
+    return readNonSecretJson<Record<string, string>>(draftsCacheKey(userId), {});
+  },
+
+  setDraft(userId: string, conversationKey: string, text: string): void {
+    if (!userId) return;
+    const drafts = this.getDrafts(userId);
+    if (!text.trim()) delete drafts[conversationKey];
+    else drafts[conversationKey] = text;
+    writeNonSecretJson(draftsCacheKey(userId), drafts);
+  },
+
+  /**
+   * Completely wipes active tokens, PKCE state, and ALL user-scoped sync caches & drafts
+   * on logout, account switch, or device revocation (GPT Blocker #1 & #3).
+   */
+  purgeAllSessionData(options?: { keepDirectKeys?: boolean }): void {
+    activeSecureBackend.removeItem(NATIVE_TOKENS_SLOT);
+    activeSecureBackend.removeItem(OAUTH_LEG_A_SLOT);
+    inMemoryWebSession = null;
+
+    if (!options?.keepDirectKeys) {
+      localDirectKeyVault.clearAll();
+    }
+
+    scrubLegacyAndSecretKeysFromLocalStorage();
+    const storage = safeGetNonSecretStorage();
+    if (!storage) return;
+    try {
+      const toRemove: string[] = [];
+      for (let i = 0; i < storage.length; i += 1) {
+        const k = storage.key(i);
+        if (
+          k &&
+          (k.startsWith(SYNC_CACHE_PREFIX) || k.startsWith(DRAFTS_PREFIX))
+        ) {
+          toRemove.push(k);
+        }
+      }
+      for (const k of toRemove) {
+        storage.removeItem(k);
+      }
+    } catch {
+      // Ignore storage errors
+    }
   },
 };
+
+// Proactively scrub any legacy v1 plaintext keys on module load
+scrubLegacyAndSecretKeysFromLocalStorage();
