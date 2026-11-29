@@ -1,0 +1,167 @@
+@import "katex/dist/katex.min.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --bg-canvas: 216 28% 98%;
+    --bg-subtle: 215 24% 95%;
+    --bg-surface: 0 0% 100%;
+    --bg-elevated: 0 0% 100%;
+
+    --text-primary: 220 26% 11%;
+    --text-secondary: 218 15% 35%;
+    --text-muted: 216 12% 52%;
+
+    --border-subtle: 216 20% 90%;
+    --border-strong: 216 18% 82%;
+
+    --accent-primary: 207 85% 40%;
+    --accent-hover: 207 88% 34%;
+    --accent-soft: 207 85% 95%;
+  }
+
+  .dark {
+    --bg-canvas: 220 18% 7%;
+    --bg-subtle: 220 16% 10%;
+    --bg-surface: 220 16% 12%;
+    --bg-elevated: 220 15% 15%;
+
+    --text-primary: 214 24% 94%;
+    --text-secondary: 215 14% 72%;
+    --text-muted: 216 11% 52%;
+
+    --border-subtle: 220 14% 18%;
+    --border-strong: 220 14% 25%;
+
+    --accent-primary: 204 88% 54%;
+    --accent-hover: 204 90% 60%;
+    --accent-soft: 206 55% 16%;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+  }
+
+  body.transparent-window {
+    background: transparent !important;
+  }
+}
+
+/* Tiptap WYSIWYG Editor Styling */
+.omnispark-tiptap .ProseMirror {
+  outline: none;
+  min-height: 54px;
+  max-height: 240px;
+  overflow-y: auto;
+  font-size: 0.9375rem;
+  line-height: 1.62;
+  color: hsl(var(--text-primary));
+}
+
+.omnispark-tiptap .ProseMirror p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: hsl(var(--text-muted));
+  pointer-events: none;
+  height: 0;
+}
+
+.omnispark-tiptap .ProseMirror p {
+  margin: 0.2rem 0;
+}
+
+.omnispark-tiptap .ProseMirror h1 {
+  font-size: 1.35rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  margin: 0.45rem 0 0.25rem;
+}
+
+.omnispark-tiptap .ProseMirror h2 {
+  font-size: 1.18rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  margin: 0.4rem 0 0.2rem;
+}
+
+.omnispark-tiptap .ProseMirror h3,
+.omnispark-tiptap .ProseMirror h4 {
+  font-size: 1.04rem;
+  font-weight: 600;
+  margin: 0.35rem 0 0.15rem;
+}
+
+.omnispark-tiptap .ProseMirror ul {
+  list-style-type: disc;
+  padding-left: 1.35rem;
+  margin: 0.3rem 0;
+}
+
+.omnispark-tiptap .ProseMirror ol {
+  list-style-type: decimal;
+  padding-left: 1.35rem;
+  margin: 0.3rem 0;
+}
+
+.omnispark-tiptap .ProseMirror blockquote {
+  border-left: 3px solid hsl(var(--accent-primary) / 0.55);
+  padding-left: 0.85rem;
+  margin: 0.35rem 0;
+  color: hsl(var(--text-secondary));
+}
+
+.omnispark-tiptap .ProseMirror code {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 0.84em;
+  padding: 0.12rem 0.35rem;
+  border-radius: 0.3rem;
+  background: hsl(var(--bg-subtle));
+}
+
+.omnispark-tiptap .ProseMirror pre {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 0.84rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: 0.5rem;
+  background: hsl(var(--bg-subtle));
+  border: 1px solid hsl(var(--border-subtle));
+  margin: 0.4rem 0;
+  overflow-x: auto;
+}
+
+.omnispark-tiptap .ProseMirror pre code {
+  padding: 0;
+  background: transparent;
+}
+
+.omnispark-tiptap .ProseMirror a {
+  color: hsl(var(--accent-primary));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* Subtle native-like scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: hsl(var(--border-strong) / 0.65);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: hsl(var(--text-muted) / 0.65);
+}
