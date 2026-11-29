@@ -97,17 +97,24 @@
 
 ## 4. 同步状态机、世代重置 (`syncEpoch`)、7 天墓碑与 WS 协议 (`sync.ts`, `ws.ts`)
 
-### 4.1 同步世代 (`syncEpoch`)、单调 `version` 与零泄露拒绝语义
-- 数据库元数据表维护全局世代标识 **`syncEpoch`**（UUID），在首次建库与**每次从 R2 快照恢复上线前强制轮换为全新值**，彻底解决快照回滚导致 `localCursor > latestCursor` 无法被游标比较察觉的问题。
+### 4.1 同步世代 (`syncEpoch`)、增量/全量双路径与零泄露拒绝语义
+- 数据库元数据表维护全局世代标识 **`syncEpoch`**（UUID），在首次建库与**每次从 R2 快照恢复上线前强制轮换为全新值**，彻底解决快照回滚导致 `localCursor > latestCursor` 无法察觉的问题。
 - 每个用户维护独立单调序列 `user_sync_seq`，在 SQLite `BEGIN IMMEDIATE` 事务中每写入一行分配唯一 `version`。
-- **Pull (`GET /api/sync/pull?syncEpoch=&cursor=&limit=`)**：
-  - 若客户端传入的 `syncEpoch !== server.syncEpoch`，或 `cursor < minValidCursor`，或 `cursor > serverLatestCursor`，服务端立即返回 `resetRequired: true`（携带新 `syncEpoch`、空变更页），指示客户端执行全量重置；
-  - 正常增量按 `version > cursor ORDER BY version LIMIT limit` 且单页软上限 ~1 MiB 返回；同一分页内消息可能先于所属会话到达，客户端须暂存孤儿消息不得丢弃。
+- **Pull (`GET /api/sync/pull?mode=delta|full&syncEpoch=&snapshotCursor=&cursor=&limit=`) 双模式路径**：
+  1. **增量模式 (`mode=delta`，默认)**：校验 `syncEpoch === server.syncEpoch` 且 `minValidCursor <= cursor <= serverLatestCursor`。任一不满足即返回 `resetRequired: true`（空变更页 + 当前 `syncEpoch` / `minValidCursor`）；满足则按 `version > cursor ORDER BY version LIMIT limit` 且单页软上限 ~1 MiB 返回增量（同一分页内孤儿消息须暂存）。
+  2. **全量快照分页模式 (`mode=full`，独立于 `minValidCursor` 拦截，绝不死循环)**：用于新设备首次同步或重置后全量恢复：
+     - 第 1 页请求 `mode=full&cursor=0`（**不检查 `cursor < minValidCursor`**），服务端锁定 `snapshotCursor = serverLatestCursor`（必然 `>= minValidCursor`），仅分页返回活跃记录（`deleted_at IS NULL AND (expires_at IS NULL OR expires_at > serverNow)` 且 `version > cursor AND version <= snapshotCursor`），单页软上限 ~1 MiB；
+     - 第 2..N 页携带服务端返回的 `syncEpoch`、`snapshotCursor` 与上一页 `nextCursor` 继续翻页；若翻页中途发生快照恢复导致 `syncEpoch` 轮换，服务端返 `resetRequired: true` 让客户端从第 1 页重启；
+     - 末页（`hasMore = false`）强制返回 `nextCursor = snapshotCursor`（即使当前活跃记录为 0 条也立即完成且 `nextCursor >= minValidCursor`）；客户端落盘 `(localEpoch = syncEpoch, localCursor = nextCursor)` 后无缝切回 `mode=delta` 补齐翻页期间新增变更。
 - **Push (`POST /api/sync/push`)**：
-  - **世代门禁（拒绝旧世代离线批次）**：请求体必填 `syncEpoch`；若 `req.syncEpoch !== server.syncEpoch`，服务端拒绝整批推送并返回 **`409 sync_epoch_mismatch`**（`details: { expectedSyncEpoch }`），零写入、零推进游标，防止快照恢复或重置前的离线旧批次把已删/已过期记录重新复活。
+  - **双维度旧批次门禁（零写入、零推进游标）**：请求体必填 **`syncEpoch`** 与 **`lastSyncedCursor`**（客户端基准游标）：
+    - 若 `req.syncEpoch !== server.syncEpoch` → 拒绝整批并返回 **`409 sync_epoch_mismatch`**（拦截快照恢复前的旧世代批次）；
+    - 若 `req.lastSyncedCursor < server.minValidCursor` 或 `req.lastSyncedCursor > serverLatestCursor` → 拒绝整批并返回 **`409 sync_cursor_stale`**（拦截 30 天墓碑 GC 前同世代离线旧批次，杜绝旧批次零感知写入复活已 GC 墓碑）。
   - 仅接受严格白名单 Patch（`ConversationPatchSchema`、`MessagePatchSchema`、`UserPreferencesPatchSchema`），拒绝客户端传入 `expiresAt`、`promotedAt`、`purgedAt`、`version` 或原始 `r2Key`。
-  - **不可变与服务端掌控规则**：
-    - `Message.conversationId` 创建后**严禁修改**（尝试将已有消息移动到其他会话一律以 `reason: 'invalid'` 拒绝）；
+  - **不可变、新建/更新分离与服务端掌控规则**：
+    - `baseVersion === null` 严格为 **CREATE-ONLY**（目标 ID 若在库中已存在——含墓碑或他人行——一律以 `conflict`/`forbidden` 拒绝，绝不复活墓碑）；
+    - `baseVersion !== null` 严格为 **UPDATE-ONLY**（目标行若不存在——含已被 30 天 GC 物理移除的行——一律以 `reason: 'not_found', current: null` 拒绝，绝不重建复活）；
+    - `Message.conversationId` 创建后**严禁修改**（修改既有消息的 `conversationId` 一律以 `reason: 'invalid'` 拒绝）；
     - 新建 `selection` 时由服务端权威赋 `expiresAt = serverNow + SELECTION_TTL_MS`；禁止通过 push 在 `selection` <-> `chat` 间互转；
     - **服务端到期即刻生效**：一旦 `serverNow >= expiresAt`（即使尚未到每小时清理点），服务端立即停止对该划词会话及其消息的读取、写入、续聊与附件 URL 签发（写入返回 `rejected[].reason = 'expired'`，续聊返回 `410`）；
     - **墓碑不可撤销（防复活）**：一旦会话或消息进入墓碑（`deletedAt != null` 或 `purgedAt != null`），任何离线旧批次推送（包括尝试将 `deletedAt` 置回 `null` 或复用旧 ID 重建）一律拒绝，绝不复活记录。
@@ -122,15 +129,15 @@
 - **快照恢复与 30 天墓碑 GC 后的重置语义**：
   1. 从 R2 快照恢复时，服务端在开放 HTTP/WS 流量前必须依次执行：① 运行到期清理任务；② **轮换新 `syncEpoch`**；③ 清理 24h 幂等缓存表（防旧世代缓存误放行）。
   2. 所有墓碑保留 30 天（`TOMBSTONE_RETENTION_MS`）后由 GC 物理清除并推进 `minValidCursor`。
-  3. 客户端一旦触发重置条件（`localEpoch !== syncEpoch`、`localCursor < minValidCursor`、`localCursor > latestCursor` 或 pull 返回 `resetRequired: true`），必须：① 清空本地同步缓存并**清空/隔离所有旧世代未提交离线队列**（绝不自动重放旧批次复活记录）；② 保存新 `syncEpoch` 并从 `cursor = 0` 全量拉取服务端权威状态。
+  3. 客户端一旦触发重置条件（`localEpoch !== syncEpoch`、`localCursor < minValidCursor`、`localCursor > latestCursor`、`pull` 返 `resetRequired: true` 或 `push` 返 `409 sync_epoch_mismatch / sync_cursor_stale`），必须：① 清空本地同步缓存并**清空/隔离所有旧待发离线队列**（绝不自动重放旧批次复活记录）；② 调用独立全量路径 **`GET /api/sync/pull?mode=full&cursor=0`** 完整拉取所有分页直至 `hasMore = false`；③ 保存服务端返回的 `(syncEpoch, nextCursor)` 后恢复正常增量同步。
 - **原子续聊 (`POST /api/selections/:id/promote`)**：在单一事务中校验归属、非墓碑且 `expires_at > serverNow` 后原子转正（`type='chat', expires_at=NULL, promoted_at=serverNow, version=+1`）。已是 `chat` 幂等返回 `200`；本人划词已过期返回 `410 selection_expired`；不存在/他人/墓碑返回 `404`。
 
 ### 4.3 WebSocket 协议 (`/ws`)
 - 首帧 5 秒内完成 `{ type: 'auth', token | ticket }` 鉴权（禁止 URL Query 传令牌）；心跳每 25 秒 `ping`、60 秒空闲断开；关闭码 `4001`/`4003`/`4009`。
 - **`auth:ok` 建连后同步规则**：收到 `auth:ok ({ syncEpoch, latestCursor, minValidCursor, serverTime })` 后，客户端立即核对本地 `(localEpoch, localCursor)`：
-  1. 若 `localEpoch !== syncEpoch` **或** `localCursor < minValidCursor` **或** `localCursor > latestCursor` → 触发 §4.2 全量重置流程（清缓存 + 丢弃/隔离旧世代待发批次 + 更新 `syncEpoch` + 从 `cursor = 0` 全量 pull）；
-  2. 否则若 `localCursor < latestCursor` → 立即调用 `GET /api/sync/pull?syncEpoch=<syncEpoch>&cursor=<localCursor>` 补齐离线增量。
-- `sync:delta` 携带 `fromCursor`；若 `fromCursor !== localCursor` 则丢弃并立即 pull；超 256 KiB 改发 `sync:hint`。
+  1. 若 `localEpoch !== syncEpoch` **或** `localCursor < minValidCursor` **或** `localCursor > latestCursor` → 触发 §4.2 全量重置流程（清缓存 + 丢弃/隔离旧待发批次 + 走 **`GET /api/sync/pull?mode=full&cursor=0`** 全量分页拉取直至结束）；
+  2. 否则若 `localCursor < latestCursor` → 立即调用 `GET /api/sync/pull?mode=delta&syncEpoch=<syncEpoch>&cursor=<localCursor>` 补齐离线增量。
+- `sync:delta` 携带 `fromCursor`；若 `fromCursor !== localCursor` 则丢弃并立即走 `mode=delta` pull；超 256 KiB 改发 `sync:hint`。
 - iOS SideStore 无后台常驻，切回前台必须重连 WS 并按上述 `auth:ok` 规则补齐。
 
 ---

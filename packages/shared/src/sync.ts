@@ -16,19 +16,59 @@ import { RichDocJsonSchema } from "./rich-text.js";
 
 /* ======================== Sync Pull ======================== */
 
-export const SyncPullQuerySchema = z.object({
-  /** 客户端当前持有的服务端同步世代标识（首次全量拉取可省略；不匹配服务端当前 syncEpoch 时强制 resetRequired） */
-  syncEpoch: z.string().min(1).max(64).optional(),
-  cursor: z.coerce.number().int().nonnegative().default(0),
-  limit: z.coerce.number().int().min(1).max(500).default(200),
-});
+export const SyncPullModeSchema = z.enum(["delta", "full"]);
+export type SyncPullMode = z.infer<typeof SyncPullModeSchema>;
+
+/**
+ * GET /api/sync/pull 查询参数（落实 GPT rev 10）：
+ * - mode = 'delta'（默认增量拉取）：校验 syncEpoch === server.syncEpoch 且 minValidCursor <= cursor <= serverLatestCursor，
+ *   任一不满足即返回 resetRequired: true；
+ * - mode = 'full'（全量快照分页拉取，独立于 minValidCursor 拦截）：
+ *   第 1 页传 mode=full&cursor=0（不校验 cursor < minValidCursor），服务端锁定 snapshotCursor = serverLatestCursor
+ *   并仅分页返回活跃（未删除、未到期）记录（version > cursor AND version <= snapshotCursor）；
+ *   第 2..N 页携带同一 syncEpoch 与 snapshotCursor 继续分页（中途若 syncEpoch 轮换则返 resetRequired: true）；
+ *   末页（hasMore = false）的 nextCursor 固定等于 snapshotCursor（必然 >= minValidCursor），全量完成后无缝切回 delta 模式。
+ */
+export const SyncPullQuerySchema = z
+  .object({
+    mode: SyncPullModeSchema.default("delta"),
+    /** 客户端当前持有的服务端同步世代标识；delta 模式与 full 模式第 2..N 页须匹配服务端 syncEpoch */
+    syncEpoch: z.string().min(1).max(64).optional(),
+    /** 仅 mode='full' 第 2..N 页携带，用于锁定同一快照上界避免并发写入造成翻页漂移 */
+    snapshotCursor: z.coerce.number().int().nonnegative().optional(),
+    cursor: z.coerce.number().int().nonnegative().default(0),
+    limit: z.coerce.number().int().min(1).max(500).default(200),
+  })
+  .superRefine((q, ctx) => {
+    if (q.mode === "delta" && q.snapshotCursor !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["snapshotCursor"],
+        message: "snapshotCursor is only valid when mode=full",
+      });
+    }
+    if (
+      q.mode === "full" &&
+      q.snapshotCursor !== undefined &&
+      q.cursor > q.snapshotCursor
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["cursor"],
+        message: "cursor cannot exceed snapshotCursor in full pull mode",
+      });
+    }
+  });
 export type SyncPullQuery = z.infer<typeof SyncPullQuerySchema>;
 
 export const SyncPullResponseSchema = z.object({
-  /** 服务端同步世代 ID：DB 初始化或从 R2 快照恢复上线前强制轮换，用于识别回滚与全量重同步 */
+  mode: SyncPullModeSchema,
+  /** 服务端同步世代 ID：DB 初始化或从 R2 快照恢复上线前强制轮换 */
   syncEpoch: z.string().min(1).max(64),
+  /** 仅 mode='full' 返回：本轮全量拉取锁定的服务端上界游标（末页 nextCursor === snapshotCursor） */
+  snapshotCursor: z.number().int().nonnegative().nullable().default(null),
   nextCursor: z.number().int().nonnegative(),
-  /** 若客户端 syncEpoch 不匹配、游标小于 minValidCursor 或大于服务端最新游标，resetRequired 为 true，客户端须清空本地缓存全量重拉 */
+  /** 30 天墓碑 GC 推进的最小有效增量游标；仅对 mode='delta' 触发重置，不阻断 mode='full' */
   minValidCursor: z.number().int().nonnegative(),
   resetRequired: z.boolean().default(false),
   /** 服务端权威当前时间戳（用于校正客户端 7 天倒计时显示与 updatedAt 钳制） */
@@ -114,8 +154,14 @@ export const UserPreferencesPatchSchema = z
 export type UserPreferencesPatch = z.infer<typeof UserPreferencesPatchSchema>;
 
 export const SyncPushRequestSchema = z.object({
-  /** 必填：客户端当前持有的服务端 syncEpoch；不匹配当前服务端世代时整批返回 409 sync_epoch_mismatch 防止旧批次复活记录 */
+  /** 必填：客户端当前持有的服务端 syncEpoch；不匹配当前服务端世代时整批返回 409 sync_epoch_mismatch */
   syncEpoch: z.string().min(1).max(64),
+  /**
+   * 必填：本批次生成时客户端已确认的基准同步游标；
+   * 若 lastSyncedCursor < server.minValidCursor（GC 前同世代离线旧批次）或 > serverLatestCursor，
+   * 服务端拒绝整批推送并返回 409 sync_cursor_stale（零写入、零推进游标），彻底阻断旧批次复活已 GC 墓碑。
+   */
+  lastSyncedCursor: z.number().int().nonnegative(),
   /** 作用域 (userId, 'sync:push', idempotencyKey)，服务端保存 24h 请求体哈希；重放时仍服从即时到期规则，严禁回显已过期 current */
   idempotencyKey: z.string().min(8).max(128),
   conversations: z

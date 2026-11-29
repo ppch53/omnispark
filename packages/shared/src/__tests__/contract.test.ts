@@ -21,6 +21,7 @@ import {
   RichDocJsonSchema,
   SELECTION_TTL_MS,
   SSE_STREAM_LIMITS,
+  SyncPullQuerySchema,
   SyncPullResponseSchema,
   SyncPushRequestSchema,
   SyncRejectedItemSchema,
@@ -279,15 +280,24 @@ describe("@omnispark/shared M0 v3 hardened contracts", () => {
     expect(
       SyncPushRequestSchema.parse({
         syncEpoch: "epoch_2026_v1",
+        lastSyncedCursor: 10,
         idempotencyKey: "idem_12345678",
         conversations: [convPatch],
         messages: [msgPatch],
       }).conversations,
     ).toHaveLength(1);
 
-    // Push without syncEpoch must fail (prevents stale pre-reset batches)
+    // Push without syncEpoch or lastSyncedCursor must fail (prevents stale pre-reset / pre-GC batches)
     expect(() =>
       SyncPushRequestSchema.parse({
+        lastSyncedCursor: 10,
+        idempotencyKey: "idem_12345678",
+        conversations: [convPatch],
+      }),
+    ).toThrow();
+    expect(() =>
+      SyncPushRequestSchema.parse({
+        syncEpoch: "epoch_2026_v1",
         idempotencyKey: "idem_12345678",
         conversations: [convPatch],
       }),
@@ -372,8 +382,31 @@ describe("@omnispark/shared M0 v3 hardened contracts", () => {
     });
     expect(msg.version).toBe(43);
 
-    const pull = SyncPullResponseSchema.parse({
+    const fullPageQuery = SyncPullQuerySchema.parse({
+      mode: "full",
       syncEpoch: "epoch_2026_v1",
+      snapshotCursor: 1200,
+      cursor: 0,
+      limit: 200,
+    });
+    expect(fullPageQuery.mode).toBe("full");
+
+    // Reject snapshotCursor in delta mode and reject cursor > snapshotCursor in full mode
+    expect(() =>
+      SyncPullQuerySchema.parse({ mode: "delta", snapshotCursor: 1200 }),
+    ).toThrow(/mode=full/);
+    expect(() =>
+      SyncPullQuerySchema.parse({
+        mode: "full",
+        snapshotCursor: 100,
+        cursor: 200,
+      }),
+    ).toThrow(/exceed snapshotCursor/);
+
+    const pull = SyncPullResponseSchema.parse({
+      mode: "full",
+      syncEpoch: "epoch_2026_v1",
+      snapshotCursor: 43,
       nextCursor: 43,
       minValidCursor: 10,
       resetRequired: false,
@@ -384,6 +417,7 @@ describe("@omnispark/shared M0 v3 hardened contracts", () => {
       preferences: null,
     });
     expect(pull.syncEpoch).toBe("epoch_2026_v1");
+    expect(pull.snapshotCursor).toBe(43);
     expect(pull.minValidCursor).toBe(10);
     expect(DEFAULT_SELECTION_PRESETS).toHaveLength(4);
   });
