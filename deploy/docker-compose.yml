@@ -2,10 +2,11 @@
 #
 # Egress isolation note: docker networks cannot fully block a container from
 # reaching cloud metadata endpoints or RFC1918 hosts on the host network.
-# Apply the host-level DOCKER-USER iptables rules in egress-firewall.example.sh
-# (drops traffic from the server's edge subnet to 169.254.169.254, RFC1918,
-# 100.64/10 and the host itself). The SSRF-safe outbound client in the server
-# is the primary defense; those rules are defense-in-depth.
+# Apply the host-level iptables rules in egress-firewall.example.sh (matches
+# the os-edge0 bridge interface; drops forwarded traffic to 169.254.169.254,
+# RFC1918/CGNAT/reserved ranges and blocks container→host traffic), then run
+# verify-egress.sh to prove the blocks. The SSRF-safe outbound client in the
+# server is the primary defense; those rules are defense-in-depth.
 
 services:
   server:
@@ -73,9 +74,14 @@ networks:
   # server <-> searxng only; no internet access at all
   internal:
     internal: true
-  # server egress (upstream LLM APIs) + host port publishing
+  # server egress (upstream LLM APIs) + host port publishing.
+  # deterministic name/bridge iface so egress-firewall.example.sh can match -i os-edge0
   edge:
+    name: omnispark_edge
     driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: os-edge0
+    enable_ipv6: false
   # searxng egress to upstream search engines only
   searxng-egress:
     driver: bridge
