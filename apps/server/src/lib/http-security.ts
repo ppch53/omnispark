@@ -103,6 +103,7 @@ export function corsMiddleware(config: AppConfig): MiddlewareHandler {
     await next();
     if (allowed) {
       c.header("Access-Control-Allow-Origin", allowed);
+      c.header("Access-Control-Expose-Headers", "Retry-After");
       c.header("Vary", "Origin");
     }
   };

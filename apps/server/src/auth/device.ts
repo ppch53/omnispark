@@ -56,7 +56,7 @@ export function createDeviceRoutes(deps: AppDeps): Hono<{ Variables: AppVariable
     const ip = clientIp(c, deps.config.trustProxy) ?? "unknown";
     enforceRateLimit(deps, "device_start", ip, { limit: 10, windowMs: 3600_000 });
     const body = await parseJson(c, DeviceCodeStartRequestSchema);
-    if (body.platform === "web") throw new ApiException(400, "invalid_request");
+    if (body.platform === "web") throw new ApiException(400, "invalid_request", { details: { reason: "web_pairing_start_unsupported" } });
     const now = deps.clock.now();
     // userCode must be unique among pending unexpired rows
     let userCode = "";
