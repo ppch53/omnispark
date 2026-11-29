@@ -1,0 +1,175 @@
+import { z } from "zod";
+import { PlatformSchema, SYNC_PUSH_LIMITS } from "./common.js";
+import {
+  ConversationSchema,
+  ConversationTypeSchema,
+  MessageQuoteSchema,
+  MessageRoleSchema,
+  MessageSchema,
+  MessageStatusSchema,
+  SelectionPresetSchema,
+  UserPreferencesSchema,
+  WebCitationSchema,
+  WebSearchModeSchema,
+} from "./domain.js";
+import { RichDocJsonSchema } from "./rich-text.js";
+
+/* ======================== Sync Pull ======================== */
+
+export const SyncPullQuerySchema = z.object({
+  cursor: z.coerce.number().int().nonnegative().default(0),
+  limit: z.coerce.number().int().min(1).max(500).default(200),
+});
+export type SyncPullQuery = z.infer<typeof SyncPullQuerySchema>;
+
+export const SyncPullResponseSchema = z.object({
+  nextCursor: z.number().int().nonnegative(),
+  /** 若客户端游标小于 minValidCursor（早于 30 天墓碑 GC 窗口），resetRequired 为 true，客户端须清空本地缓存全量重拉 */
+  minValidCursor: z.number().int().nonnegative(),
+  resetRequired: z.boolean().default(false),
+  /** 服务端权威当前时间戳（用于校正客户端 7 天倒计时显示与 updatedAt 钳制） */
+  serverTime: z.number().int().nonnegative(),
+  hasMore: z.boolean(),
+  conversations: z.array(ConversationSchema),
+  messages: z.array(MessageSchema),
+  preferences: UserPreferencesSchema.nullable(),
+});
+export type SyncPullResponse = z.infer<typeof SyncPullResponseSchema>;
+
+/* ======================== Sync Push (Strict Client-Writable Patches) ======================== */
+
+/**
+ * 客户端仅可写白名单字段（落实 GPT §7.7 & Claude §8.1-c/e）：
+ * 禁止客户端传入 expiresAt / promotedAt / purgedAt / version；
+ * createType 仅在新建时生效，服务端强制计算 selection TTL 且禁止通过 push 在 selection <-> chat 之间篡改。
+ */
+export const ConversationPatchSchema = z
+  .object({
+    id: z.string().min(1).max(64),
+    /** 客户端上次观察到的服务端 version；新建为 null */
+    baseVersion: z.number().int().nonnegative().nullable(),
+    /** 仅新建会话时采用；已存在会话修改会被忽略或拒绝 */
+    createType: ConversationTypeSchema.optional(),
+    title: z.string().max(200).optional(),
+    providerId: z.string().nullable().optional(),
+    modelId: z.string().nullable().optional(),
+    pinned: z.boolean().optional(),
+    sourcePlatform: PlatformSchema.nullable().optional(),
+    sourceApp: z.string().max(120).nullable().optional(),
+    selectionPresetId: z.string().nullable().optional(),
+    updatedAt: z.number().int().nonnegative(),
+    /** 软删除时间戳；非空表示用户主动删除（删除优先于修改） */
+    deletedAt: z.number().int().nonnegative().nullable().optional(),
+  })
+  .strict();
+export type ConversationPatch = z.infer<typeof ConversationPatchSchema>;
+
+/**
+ * 消息客户端可写 Patch：
+ * 附件只能传 attachmentIds（由服务端核验属主与 ready 状态并回填权威 Attachment 元数据，杜绝伪造 r2Key）。
+ */
+export const MessagePatchSchema = z
+  .object({
+    id: z.string().min(1).max(64),
+    conversationId: z.string().min(1).max(64),
+    baseVersion: z.number().int().nonnegative().nullable(),
+    role: MessageRoleSchema,
+    contentMarkdown: z.string(),
+    richDocJson: RichDocJsonSchema.nullable().optional(),
+    quote: MessageQuoteSchema.nullable().optional(),
+    attachmentIds: z.array(z.string().min(1).max(64)).max(16).default([]),
+    reasoning: z.string().nullable().optional(),
+    citations: z.array(WebCitationSchema).max(20).optional(),
+    modelId: z.string().nullable().optional(),
+    status: MessageStatusSchema.default("done"),
+    errorMessage: z.string().max(1000).nullable().optional(),
+    createdAt: z.number().int().nonnegative(),
+    updatedAt: z.number().int().nonnegative(),
+    deletedAt: z.number().int().nonnegative().nullable().optional(),
+  })
+  .strict();
+export type MessagePatch = z.infer<typeof MessagePatchSchema>;
+
+export const UserPreferencesPatchSchema = z
+  .object({
+    baseVersion: z.number().int().nonnegative().nullable(),
+    theme: z.enum(["system", "light", "dark"]).optional(),
+    defaultChatProviderId: z.string().nullable().optional(),
+    defaultChatModelId: z.string().nullable().optional(),
+    defaultSelectionProviderId: z.string().nullable().optional(),
+    defaultSelectionModelId: z.string().nullable().optional(),
+    webSearchMode: WebSearchModeSchema.optional(),
+    macSelectionToolbarEnabled: z.boolean().optional(),
+    macSelectionAppBlacklist: z.array(z.string().max(128)).max(100).optional(),
+    selectionPresets: z.array(SelectionPresetSchema).max(20).optional(),
+    updatedAt: z.number().int().nonnegative(),
+  })
+  .strict();
+export type UserPreferencesPatch = z.infer<typeof UserPreferencesPatchSchema>;
+
+export const SyncPushRequestSchema = z.object({
+  /** 作用域 (userId, 'sync:push', idempotencyKey)，服务端保存 24h 请求体哈希；同键异体返回 409 */
+  idempotencyKey: z.string().min(8).max(128),
+  conversations: z
+    .array(ConversationPatchSchema)
+    .max(SYNC_PUSH_LIMITS.MAX_CONVERSATIONS)
+    .default([]),
+  messages: z
+    .array(MessagePatchSchema)
+    .max(SYNC_PUSH_LIMITS.MAX_MESSAGES)
+    .default([]),
+  preferences: UserPreferencesPatchSchema.nullable().optional(),
+});
+export type SyncPushRequest = z.infer<typeof SyncPushRequestSchema>;
+
+export const SyncRejectionReasonSchema = z.enum([
+  "conflict",
+  "forbidden",
+  "not_found",
+  "invalid",
+  "expired",
+]);
+export type SyncRejectionReason = z.infer<typeof SyncRejectionReasonSchema>;
+
+export const SyncRejectedItemSchema = z.discriminatedUnion("entity", [
+  z.object({
+    entity: z.literal("conversation"),
+    id: z.string(),
+    reason: SyncRejectionReasonSchema,
+    current: ConversationSchema.nullable(),
+  }),
+  z.object({
+    entity: z.literal("message"),
+    id: z.string(),
+    reason: SyncRejectionReasonSchema,
+    current: MessageSchema.nullable(),
+  }),
+  z.object({
+    entity: z.literal("preferences"),
+    id: z.literal("preferences"),
+    reason: SyncRejectionReasonSchema,
+    current: UserPreferencesSchema.nullable(),
+  }),
+]);
+export type SyncRejectedItem = z.infer<typeof SyncRejectedItemSchema>;
+
+export const SyncPushResponseSchema = z.object({
+  /** 仅供参考的当前服务端游标回执，客户端不得直接将其作为本地 lastCursor（游标只通过 pull 或 sync:delta 推进） */
+  latestCursor: z.number().int().nonnegative(),
+  serverTime: z.number().int().nonnegative(),
+  acceptedConversationIds: z.array(z.string()),
+  acceptedMessageIds: z.array(z.string()),
+  acceptedPreferences: z.boolean().default(false),
+  rejected: z.array(SyncRejectedItemSchema).default([]),
+});
+export type SyncPushResponse = z.infer<typeof SyncPushResponseSchema>;
+
+/** POST /api/selections/:id/promote（空请求体；已是 chat 幂等 200；本人已过期 410；不存在/墓碑 404） */
+export const PromoteSelectionResponseSchema = z.object({
+  conversation: ConversationSchema,
+  /** 仅供回执参考，客户端同步游标仍由 WS sync:delta 或 pull 推进 */
+  latestCursor: z.number().int().nonnegative(),
+});
+export type PromoteSelectionResponse = z.infer<
+  typeof PromoteSelectionResponseSchema
+>;
