@@ -1,0 +1,19 @@
+{
+  "name": "@omnispark/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "echo 'Server M1 implementation pending M0 contract finalization (Owner: Claude)'",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "echo 'Server tests will be added in M1'",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@omnispark/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  }
+}

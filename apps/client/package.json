@@ -1,0 +1,19 @@
+{
+  "name": "@omnispark/client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "echo 'Frontend M1 scaffold pending M0 contract finalization (Owner: Gemini)'",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "echo 'Frontend tests will be added in M1'",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@omnispark/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  }
+}

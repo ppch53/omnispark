@@ -1,0 +1,17 @@
+{
+  "name": "omnispark",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Lightweight cross-platform AI rich-text chat & global selection translator/explainer (macOS, Android, iOS SideStore, Web)",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev:client": "pnpm --filter @omnispark/client dev",
+    "dev:server": "pnpm --filter @omnispark/server dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "clean": "pnpm -r clean"
+  }
+}
