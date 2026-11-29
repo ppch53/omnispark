@@ -475,7 +475,8 @@ describe("RichDocJson bounded preflight, citation URLs, KaTeX, R2 images & CSP (
     }
   });
 
-  it("restricts production Web CSP in index.html to authorized origins without wildcard https: or ws: wss:", () => {
+  it("aligns production Web CSP in index.html with authorized direct origins + R2 without wildcard https: or ws: wss:", async () => {
+    const { AUTHORIZED_WEB_DIRECT_ORIGINS } = await import("../lib/local-vault.js");
     const cspMatch = indexHtml.match(
       /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/s,
     );
@@ -486,7 +487,17 @@ describe("RichDocJson bounded preflight, citation URLs, KaTeX, R2 images & CSP (
     expect(csp).not.toMatch(/\bws:/);
     expect(csp).not.toMatch(/\bwss:/);
     expect(csp).toContain("img-src 'self' blob: data: https://*.r2.cloudflarestorage.com");
-    expect(csp).toContain("connect-src 'self' https://*.r2.cloudflarestorage.com");
     expect(csp).toContain("object-src 'none'");
+    expect(csp).toContain("base-uri 'none'");
+
+    const connectMatch = csp.match(/connect-src\s+([^;]+)/);
+    expect(connectMatch).not.toBeNull();
+    const connectTokens = connectMatch![1]!.trim().split(/\s+/);
+    expect(connectTokens).toEqual([
+      "'self'",
+      "https://*.r2.cloudflarestorage.com",
+      ...AUTHORIZED_WEB_DIRECT_ORIGINS,
+    ]);
+    expect(connectTokens).not.toContain("https://unlisted-custom-gateway.example");
   });
 });

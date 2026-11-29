@@ -130,6 +130,16 @@ export class MockBackendAdapter implements OmniSparkBackendAdapter {
 
   private activeUserId: string | null = "user-admin-01";
   private activeDeviceId = "dev-web-primary-01";
+  private sessionGeneration = 0;
+
+  advanceSessionGeneration(): number {
+    this.sessionGeneration += 1;
+    return this.sessionGeneration;
+  }
+
+  getSessionGeneration(): number {
+    return this.sessionGeneration;
+  }
 
   constructor() {
     this.seedInitialWorld();

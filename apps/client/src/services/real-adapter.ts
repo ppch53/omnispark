@@ -95,15 +95,82 @@ import {
 
 const CSRF_HEADER = "X-OmniSpark-CSRF";
 
+function createStaleSessionError(): OmniSparkHttpError {
+  return new OmniSparkHttpError(499, {
+    code: "session_superseded",
+    message: "会话已切换或已注销，已中止过期请求",
+    retryable: false,
+  });
+}
+
+function combineAbortSignals(
+  primary: AbortSignal,
+  secondary?: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  if (!secondary) {
+    return { signal: primary, cleanup: () => undefined };
+  }
+  const controller = new AbortController();
+  if (primary.aborted || secondary.aborted) {
+    controller.abort();
+    return { signal: controller.signal, cleanup: () => undefined };
+  }
+  const onAbort = () => controller.abort();
+  primary.addEventListener("abort", onAbort, { once: true });
+  secondary.addEventListener("abort", onAbort, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      primary.removeEventListener("abort", onAbort);
+      secondary.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
 export class RealBackendAdapter implements OmniSparkBackendAdapter {
   readonly isMock = false;
   private readonly apiBase: string;
-  private refreshInFlight: Promise<SessionEstablishResult> | null = null;
+  private authGeneration = 0;
+  private sessionAbort = new AbortController();
+  private refreshInFlight: {
+    generation: number;
+    promise: Promise<SessionEstablishResult>;
+  } | null = null;
+  private authTransitionTail: Promise<void> = Promise.resolve();
 
   constructor(apiBase?: string) {
     const envBase =
       (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "";
     this.apiBase = (apiBase ?? envBase).replace(/\/+$/, "");
+  }
+
+  /**
+   * Advances adapter-level session generation, immediately aborting all in-flight HTTP/SSE
+   * requests and invalidating any pending refresh/writeback from the previous session (GPT rev 6 Blocker #1).
+   */
+  advanceSessionGeneration(): number {
+    this.authGeneration += 1;
+    this.sessionAbort.abort();
+    this.sessionAbort = new AbortController();
+    this.refreshInFlight = null;
+    return this.authGeneration;
+  }
+
+  getSessionGeneration(): number {
+    return this.authGeneration;
+  }
+
+  /**
+   * Serializes session-mutating auth transitions (logout, login, OAuth exchange, token/cookie refresh)
+   * so an older Web Cookie logout Set-Cookie can NEVER overwrite a newer login Set-Cookie.
+   */
+  private enqueueAuthTransition<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.authTransitionTail.then(task, task);
+    this.authTransitionTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   private resolveUrl(path: string): string {
@@ -145,7 +212,18 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     schema: S,
     body?: unknown,
     allowRefresh = true,
+    expectedGen?: number,
   ): Promise<z.output<S>> {
+    const reqGen = expectedGen ?? this.authGeneration;
+    if (reqGen !== this.authGeneration) {
+      throw createStaleSessionError();
+    }
+    const reqSignal = this.sessionAbort.signal;
+    if (reqSignal.aborted) {
+      throw createStaleSessionError();
+    }
+
+    const hadNativeTokens = Boolean(sessionStorageVault.getNativeTokens());
     const headers: Record<string, string> = {
       Accept: "application/json",
       ...this.buildAuthHeaders(method),
@@ -157,16 +235,32 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     const resp = await fetch(this.resolveUrl(path), {
       method,
       headers,
-      credentials: sessionStorageVault.getNativeTokens() ? "omit" : "include",
+      credentials: hadNativeTokens ? "omit" : "include",
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: reqSignal,
     });
 
+    // Immediately reject stale responses BEFORE touching refresh, retries, or sessionStorageVault!
+    if (reqGen !== this.authGeneration || reqSignal.aborted) {
+      throw createStaleSessionError();
+    }
+
     if (resp.status === 401 && allowRefresh) {
+      let refreshed = false;
       try {
-        await this.refreshSession();
-        return await this.requestJson(method, path, schema, body, false);
+        await this.refreshSession(reqGen);
+        refreshed = true;
       } catch {
+        if (reqGen !== this.authGeneration || reqSignal.aborted) {
+          throw createStaleSessionError();
+        }
         sessionStorageVault.purgeAllSessionData();
+      }
+      if (reqGen !== this.authGeneration || reqSignal.aborted) {
+        throw createStaleSessionError();
+      }
+      if (refreshed) {
+        return await this.requestJson(method, path, schema, body, false, reqGen);
       }
     }
 
@@ -202,18 +296,28 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       return schema.parse({});
     }
     const data: unknown = await resp.json();
+    if (reqGen !== this.authGeneration || reqSignal.aborted) {
+      throw createStaleSessionError();
+    }
     return schema.parse(data);
   }
 
   /* ======================== Auth & Sessions ======================== */
 
   async getMe(): Promise<SessionEstablishResult | null> {
+    const reqGen = this.authGeneration;
     try {
       const data = await this.requestJson(
         "GET",
         "/api/auth/me",
         WebSessionResponseSchema,
+        undefined,
+        true,
+        reqGen,
       );
+      if (reqGen !== this.authGeneration) {
+        return null;
+      }
       const nativeTokens = sessionStorageVault.getNativeTokens();
       if (nativeTokens) {
         return {
@@ -232,7 +336,12 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
         expiresAt: data.expiresAt,
       };
     } catch (err) {
-      if (err instanceof OmniSparkHttpError && (err.status === 401 || err.status === 403)) {
+      if (
+        err instanceof OmniSparkHttpError &&
+        (err.status === 401 ||
+          err.status === 403 ||
+          err.code === "session_superseded")
+      ) {
         return null;
       }
       throw err;
@@ -259,64 +368,95 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
 
   async exchangeAppOAuth(req: AppOAuthExchangeRequest): Promise<SessionEstablishResult> {
     const valid = AppOAuthExchangeRequestSchema.parse(req);
-    const tokens = await this.requestJson(
-      "POST",
-      "/api/auth/app/exchange",
-      AuthTokenResponseSchema,
-      valid,
-      false,
-    );
-    sessionStorageVault.setNativeTokens(tokens);
-    return {
-      mode: "native_bearer",
-      user: tokens.user,
-      deviceId: tokens.deviceId,
-      expiresAt: tokens.expiresAt,
-      tokens,
-    };
+    const myGen = this.advanceSessionGeneration();
+    return this.enqueueAuthTransition(async () => {
+      if (this.authGeneration !== myGen) {
+        throw createStaleSessionError();
+      }
+      const tokens = await this.requestJson(
+        "POST",
+        "/api/auth/app/exchange",
+        AuthTokenResponseSchema,
+        valid,
+        false,
+        myGen,
+      );
+      if (this.authGeneration !== myGen) {
+        throw createStaleSessionError();
+      }
+      sessionStorageVault.setNativeTokens(tokens);
+      return {
+        mode: "native_bearer",
+        user: tokens.user,
+        deviceId: tokens.deviceId,
+        expiresAt: tokens.expiresAt,
+        tokens,
+      };
+    });
   }
 
   async loginWithAccessKey(req: AccessKeyLoginRequest): Promise<SessionEstablishResult> {
     const valid = AccessKeyLoginRequestSchema.parse(req);
     const UnionSchema = z.union([AuthTokenResponseSchema, WebSessionResponseSchema]);
-    const res = await this.requestJson(
-      "POST",
-      "/api/auth/key/login",
-      UnionSchema,
-      valid,
-      false,
-    );
-    if ("accessToken" in res) {
-      sessionStorageVault.setNativeTokens(res);
+    const myGen = this.advanceSessionGeneration();
+    return this.enqueueAuthTransition(async () => {
+      if (this.authGeneration !== myGen) {
+        throw createStaleSessionError();
+      }
+      const res = await this.requestJson(
+        "POST",
+        "/api/auth/key/login",
+        UnionSchema,
+        valid,
+        false,
+        myGen,
+      );
+      if (this.authGeneration !== myGen) {
+        throw createStaleSessionError();
+      }
+      if ("accessToken" in res) {
+        sessionStorageVault.setNativeTokens(res);
+        return {
+          mode: "native_bearer",
+          user: res.user,
+          deviceId: res.deviceId,
+          expiresAt: res.expiresAt,
+          tokens: res,
+        };
+      }
+      sessionStorageVault.setWebSession(res);
       return {
-        mode: "native_bearer",
+        mode: "web_cookie",
         user: res.user,
         deviceId: res.deviceId,
         expiresAt: res.expiresAt,
-        tokens: res,
       };
-    }
-    sessionStorageVault.setWebSession(res);
-    return {
-      mode: "web_cookie",
-      user: res.user,
-      deviceId: res.deviceId,
-      expiresAt: res.expiresAt,
-    };
+    });
   }
 
-  async refreshSession(): Promise<SessionEstablishResult> {
-    if (this.refreshInFlight) return this.refreshInFlight;
+  async refreshSession(expectedGen?: number): Promise<SessionEstablishResult> {
+    const targetGen = expectedGen ?? this.authGeneration;
+    if (targetGen !== this.authGeneration) {
+      throw createStaleSessionError();
+    }
+    if (this.refreshInFlight && this.refreshInFlight.generation === targetGen) {
+      return this.refreshInFlight.promise;
+    }
 
-    this.refreshInFlight = (async () => {
+    const nativeTokensSnapshot = sessionStorageVault.getNativeTokens();
+    const targetSignal = this.sessionAbort.signal;
+
+    const promise = this.enqueueAuthTransition(async () => {
       try {
-        const nativeTokens = sessionStorageVault.getNativeTokens();
-        if (nativeTokens?.refreshToken || nativeBridge.isNativeTauri()) {
-          if (!nativeTokens?.refreshToken) {
+        if (targetGen !== this.authGeneration || targetSignal.aborted) {
+          throw createStaleSessionError();
+        }
+        if (nativeTokensSnapshot?.refreshToken || nativeBridge.isNativeTauri()) {
+          if (!nativeTokensSnapshot?.refreshToken) {
             throw new Error("No native refresh token available");
           }
           const body = NativeRefreshTokenRequestSchema.parse({
-            refreshToken: nativeTokens.refreshToken,
+            refreshToken: nativeTokensSnapshot.refreshToken,
           });
           const rotated = await this.requestJson(
             "POST",
@@ -324,7 +464,11 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
             AuthTokenResponseSchema,
             body,
             false,
+            targetGen,
           );
+          if (targetGen !== this.authGeneration || targetSignal.aborted) {
+            throw createStaleSessionError();
+          }
           sessionStorageVault.setNativeTokens(rotated);
           return {
             mode: "native_bearer" as const,
@@ -342,7 +486,11 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
           WebSessionResponseSchema,
           webBody,
           false,
+          targetGen,
         );
+        if (targetGen !== this.authGeneration || targetSignal.aborted) {
+          throw createStaleSessionError();
+        }
         sessionStorageVault.setWebSession(webSession);
         return {
           mode: "web_cookie" as const,
@@ -351,25 +499,46 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
           expiresAt: webSession.expiresAt,
         };
       } finally {
-        this.refreshInFlight = null;
+        if (this.refreshInFlight?.generation === targetGen) {
+          this.refreshInFlight = null;
+        }
       }
-    })();
+    });
 
-    return this.refreshInFlight;
+    this.refreshInFlight = { generation: targetGen, promise };
+    return promise;
   }
 
+  /**
+   * Immediately snapshots outgoing logout auth headers, advances session generation (aborting old requests),
+   * and wipes local session storage synchronously BEFORE queuing `/api/auth/logout` on the serialized
+   * auth transition queue — guarantees a slow logout can NEVER clobber a newly logged-in session or
+   * reorder Web Cookie `Set-Cookie` headers!
+   */
   async logout(): Promise<void> {
-    try {
-      await this.requestJson(
-        "POST",
-        "/api/auth/logout",
-        z.object({ ok: z.boolean().optional() }),
-        {},
-        false,
-      );
-    } finally {
-      sessionStorageVault.purgeAllSessionData();
-    }
+    const capturedUseOmit = Boolean(sessionStorageVault.getNativeTokens());
+    const capturedHeaders: Record<string, string> = {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      ...this.buildAuthHeaders("POST"),
+    };
+
+    // Synchronously invalidate prior session & wipe local secrets BEFORE any subsequent login can run
+    this.advanceSessionGeneration();
+    sessionStorageVault.purgeAllSessionData();
+
+    await this.enqueueAuthTransition(async () => {
+      try {
+        await fetch(this.resolveUrl("/api/auth/logout"), {
+          method: "POST",
+          headers: capturedHeaders,
+          credentials: capturedUseOmit ? "omit" : "include",
+          body: "{}",
+        });
+      } catch {
+        // Local wipe already succeeded synchronously
+      }
+    });
   }
 
   async listDevices(): Promise<DeviceSessionView[]> {
@@ -409,14 +578,16 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
 
   async pollDeviceCode(req: DeviceCodePollRequest): Promise<DeviceCodePollResponse> {
     const valid = DeviceCodePollRequestSchema.parse(req);
+    const reqGen = this.authGeneration;
     const res = await this.requestJson(
       "POST",
       "/api/auth/device/poll",
       DeviceCodePollResponseSchema,
       valid,
       false,
+      reqGen,
     );
-    if (res.status === "approved") {
+    if (res.status === "approved" && reqGen === this.authGeneration) {
       sessionStorageVault.setNativeTokens(res.auth);
     }
     return res;
@@ -487,62 +658,75 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     localDirectCredential?: { apiKey: string; confirmedOrigin: string } | null,
   ): AsyncGenerator<NormalizedSseEvent, void, unknown> {
     const validReq = ProxyChatRequestSchema.parse(req);
+    const reqGen = this.authGeneration;
+    const combined = combineAbortSignals(this.sessionAbort.signal, signal);
 
-    if (!provider.isShared && provider.routeMode === "direct") {
-      if (!localDirectCredential) {
+    try {
+      if (!provider.isShared && provider.routeMode === "direct") {
+        if (!localDirectCredential) {
+          yield {
+            type: "error",
+            code: "upstream_auth",
+            message:
+              "该直连渠道尚未在本机为当前地址确认 API Key，请先在「设置 → 渠道管理」录入",
+            retryable: false,
+          };
+          return;
+        }
+        yield* streamDirectUpstream(
+          provider,
+          localDirectCredential,
+          validReq,
+          combined.signal,
+          { isNativeTauri: nativeBridge.isNativeTauri() },
+        );
+        return;
+      }
+
+      const hadNativeTokens = Boolean(sessionStorageVault.getNativeTokens());
+      const resp = await fetch(this.resolveUrl("/api/proxy/chat/completions"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          ...this.buildAuthHeaders("POST"),
+        },
+        credentials: hadNativeTokens ? "omit" : "include",
+        body: JSON.stringify(validReq),
+        signal: combined.signal,
+      });
+
+      if (reqGen !== this.authGeneration || combined.signal.aborted) {
+        yield { type: "done", finishReason: "aborted" };
+        return;
+      }
+
+      if (!resp.ok || !resp.body) {
+        let msg = `流式请求失败 (HTTP ${resp.status})`;
+        let retryable = resp.status === 429 || resp.status >= 500;
+        try {
+          const rawErr: unknown = await resp.json();
+          const checked = ApiErrorSchema.safeParse(rawErr);
+          if (checked.success) {
+            msg = checked.data.error.message;
+            retryable = checked.data.error.retryable ?? retryable;
+          }
+        } catch {
+          // Ignore
+        }
         yield {
           type: "error",
-          code: "upstream_auth",
-          message:
-            "该直连渠道尚未在本机为当前地址确认 API Key，请先在「设置 → 渠道管理」录入",
-          retryable: false,
+          code: resp.status === 403 ? "model_not_allowed" : "upstream_bad_request",
+          message: msg,
+          retryable,
         };
         return;
       }
-      yield* streamDirectUpstream(
-        provider,
-        localDirectCredential,
-        validReq,
-        signal,
-      );
-      return;
+
+      yield* parseNormalizedSseStream(resp.body, combined.signal);
+    } finally {
+      combined.cleanup();
     }
-
-    const resp = await fetch(this.resolveUrl("/api/proxy/chat/completions"), {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "text/event-stream",
-        ...this.buildAuthHeaders("POST"),
-      },
-      credentials: sessionStorageVault.getNativeTokens() ? "omit" : "include",
-      body: JSON.stringify(validReq),
-      signal,
-    });
-
-    if (!resp.ok || !resp.body) {
-      let msg = `流式请求失败 (HTTP ${resp.status})`;
-      let retryable = resp.status === 429 || resp.status >= 500;
-      try {
-        const rawErr: unknown = await resp.json();
-        const checked = ApiErrorSchema.safeParse(rawErr);
-        if (checked.success) {
-          msg = checked.data.error.message;
-          retryable = checked.data.error.retryable ?? retryable;
-        }
-      } catch {
-        // Ignore
-      }
-      yield {
-        type: "error",
-        code: resp.status === 403 ? "model_not_allowed" : "upstream_bad_request",
-        message: msg,
-        retryable,
-      };
-      return;
-    }
-
-    yield* parseNormalizedSseStream(resp.body, signal);
   }
 
   async searchWeb(req: WebSearchRequest): Promise<WebSearchResponse> {
@@ -604,6 +788,7 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       method: "PUT",
       headers: requiredHeaders,
       body: blob,
+      signal: this.sessionAbort.signal,
     });
     if (!resp.ok) {
       throw new Error(`R2 staging upload failed with HTTP ${resp.status}`);
@@ -718,11 +903,14 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
   /* ======================== Realtime WebSocket (CONTRACT §4.3) ======================== */
 
   connectRealtime(callbacks: RealtimeCallbacks): RealtimeConnectionHandle {
+    const wsGen = this.authGeneration;
     let ws: WebSocket | null = null;
     let pingTimer: ReturnType<typeof setInterval> | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
     let attempt = 0;
+
+    const isStale = () => disposed || wsGen !== this.authGeneration;
 
     const clearTimers = () => {
       if (pingTimer) {
@@ -736,7 +924,7 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     };
 
     const connectOnce = async () => {
-      if (disposed) return;
+      if (isStale()) return;
       callbacks.onStatusChange?.("connecting");
 
       let authFrame: z.infer<typeof WsClientFrameSchema>;
@@ -748,18 +936,28 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
             token: nativeTokens.accessToken,
           });
         } else {
-          const ticketRes = await this.createWsTicket();
+          const ticketRes = await this.requestJson(
+            "POST",
+            "/api/auth/ws-ticket",
+            WsTicketResponseSchema,
+            {},
+            true,
+            wsGen,
+          );
+          if (isStale()) return;
           authFrame = WsClientFrameSchema.parse({
             type: "auth",
             ticket: ticketRes.ticket,
           });
         }
       } catch {
-        scheduleReconnect();
+        if (!isStale()) {
+          scheduleReconnect();
+        }
         return;
       }
 
-      if (disposed) return;
+      if (isStale()) return;
       ws = new WebSocket(this.resolveWsUrl());
 
       const authDeadline = setTimeout(() => {
@@ -767,8 +965,17 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       }, WS_HEARTBEAT_MS.AUTH_TIMEOUT);
 
       ws.onopen = () => {
+        if (isStale()) {
+          ws?.close();
+          return;
+        }
         ws?.send(JSON.stringify(authFrame));
         pingTimer = setInterval(() => {
+          if (isStale()) {
+            clearTimers();
+            ws?.close();
+            return;
+          }
           if (ws?.readyState === WebSocket.OPEN) {
             const ping = WsClientFrameSchema.parse({
               type: "ping",
@@ -780,7 +987,7 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       };
 
       ws.onmessage = (ev) => {
-        if (disposed) return;
+        if (isStale()) return;
         try {
           const raw: unknown = JSON.parse(String(ev.data));
           const frame = WsServerFrameSchema.parse(raw);
@@ -806,7 +1013,7 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       ws.onclose = (ev) => {
         clearTimeout(authDeadline);
         clearTimers();
-        if (disposed) return;
+        if (isStale()) return;
         if (ev.code === WS_CLOSE_CODES.REVOKED) {
           disposed = true;
           callbacks.onStatusChange?.("revoked");
@@ -822,7 +1029,7 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     };
 
     const scheduleReconnect = () => {
-      if (disposed) return;
+      if (isStale()) return;
       const delay = Math.min(15_000, 1000 * 2 ** Math.min(attempt, 4));
       attempt += 1;
       reconnectTimer = setTimeout(() => {
@@ -832,7 +1039,7 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
 
     const onVisibility = () => {
       if (
-        !disposed &&
+        !isStale() &&
         typeof document !== "undefined" &&
         document.visibilityState === "visible" &&
         (!ws || ws.readyState !== WebSocket.OPEN)
@@ -850,7 +1057,7 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
 
     return {
       sendAck(cursor: number) {
-        if (ws?.readyState === WebSocket.OPEN) {
+        if (!isStale() && ws?.readyState === WebSocket.OPEN) {
           const ack = WsClientFrameSchema.parse({ type: "sync:ack", cursor });
           ws.send(JSON.stringify(ack));
         }

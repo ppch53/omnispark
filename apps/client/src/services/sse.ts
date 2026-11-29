@@ -8,6 +8,7 @@ import {
 } from "@omnispark/shared";
 import {
   defaultDirectBaseUrl,
+  isAuthorizedWebDirectOrigin,
   resolveProviderUpstreamOrigin,
   type BoundDirectCredential,
 } from "../lib/local-vault.js";
@@ -125,9 +126,11 @@ function parseSseEventBlock(block: string): NormalizedSseEvent | null {
 
 /**
  * Direct-mode upstream streaming client (`routeMode === 'direct'`).
- * Security invariants (CONTRACT §1.2, §3.1 & GPT Blockers #3 & #4):
+ * Security invariants (CONTRACT §1.2, §3.1 & GPT Blockers #3, #4, rev 6):
  * - Direct credential is strictly bound to `(userId, providerId, confirmedOrigin)`;
  *   refuses to send if target URL origin does not match `credential.confirmedOrigin`.
+ * - In Web builds (`!isNativeTauri`), restricts direct requests strictly to `AUTHORIZED_WEB_DIRECT_ORIGINS`
+ *   matching the production CSP `connect-src` allowlist (blocking unauthorized origins before `fetch`).
  * - Forces `redirect: "manual"` and rejects all 3xx / opaque redirects so custom headers
  *   (`Authorization`, `x-goog-api-key`, `x-api-key`) can NEVER leak cross-origin on redirect.
  * - Enforces `SSE_STREAM_LIMITS` per-event and cumulative byte budgets.
@@ -138,6 +141,7 @@ export async function* streamDirectUpstream(
   credential: BoundDirectCredential,
   req: ProxyChatRequest,
   signal: AbortSignal,
+  options?: { isNativeTauri?: boolean },
 ): AsyncGenerator<NormalizedSseEvent, void, unknown> {
   const requestId = `direct-${crypto.randomUUID()}`;
   const expectedOrigin = resolveProviderUpstreamOrigin(
@@ -174,6 +178,18 @@ export async function* streamDirectUpstream(
       type: "error",
       code: "upstream_auth",
       message: "Target origin mismatch with confirmed direct credential",
+      retryable: false,
+    };
+    return;
+  }
+
+  const enforceWebCspAllowlist = !(options?.isNativeTauri ?? false);
+  if (enforceWebCspAllowlist && !isAuthorizedWebDirectOrigin(targetOrigin)) {
+    yield {
+      type: "error",
+      code: "upstream_bad_request",
+      message:
+        "当前 Web 构建受 CSP 限制，直连模式仅支持官方上游域名（OpenAI / Gemini / Anthropic / OpenRouter）；自定义地址请使用 vps_proxy 模式",
       retryable: false,
     };
     return;

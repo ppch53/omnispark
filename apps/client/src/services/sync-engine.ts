@@ -105,6 +105,8 @@ export class SyncEngine {
   private activePullPromise: Promise<void> | null = null;
   private activePushPromise: Promise<void> | null = null;
   private resetInProgress = false;
+  private pendingWsWatermarkDuringReset: number | null = null;
+  private pendingWsHintDuringReset = false;
   private disposed = false;
   private operationSeq = 0;
 
@@ -127,6 +129,9 @@ export class SyncEngine {
   dispose(): void {
     this.disposed = true;
     this.operationSeq += 1;
+    this.resetInProgress = false;
+    this.pendingWsWatermarkDuringReset = null;
+    this.pendingWsHintDuringReset = false;
     this.activeResetPromise = null;
     this.activePullPromise = null;
     this.activePushPromise = null;
@@ -186,14 +191,23 @@ export class SyncEngine {
   }
 
   /**
-   * CONTRACT §4.3: Handle WS `sync:delta` frame.
-   * Ignored while a full reset is staging (post-snapshot catch-up delta covers concurrent writes atomically).
-   * Drops frame and triggers `pullDelta()` immediately if `fromCursor !== localCursor`.
+   * CONTRACT §4.3 + GPT rev 6 Blocker #2: Handle WS `sync:delta` frame.
+   * While a full reset is staging, NEVER mutates live state/cursor, but records the latest WS
+   * watermark and sets a pending catch-up flag so any write arriving while the final `hasMore=false`
+   * HTTP response is in flight is guaranteed to be caught up before atomic publication!
    */
   async handleWsDelta(
     frame: Extract<WsServerFrame, { type: "sync:delta" }>,
   ): Promise<void> {
-    if (this.disposed || this.resetInProgress) return;
+    if (this.disposed) return;
+    if (this.resetInProgress) {
+      this.pendingWsWatermarkDuringReset = Math.max(
+        this.pendingWsWatermarkDuringReset ?? 0,
+        frame.cursor,
+      );
+      this.pendingWsHintDuringReset = true;
+      return;
+    }
     if (!this.state.localEpoch) {
       await this.performFullReset();
       return;
@@ -215,20 +229,27 @@ export class SyncEngine {
   }
 
   /**
-   * CONTRACT §4.3: Handle WS `sync:hint` frame (> 256 KiB delta).
+   * CONTRACT §4.3 + GPT rev 6 Blocker #2: Handle WS `sync:hint` frame (> 256 KiB delta).
+   * If a full reset is staging, marks pending catch-up so handoff pulls the hinted delta before/at publish.
    */
   async handleWsHint(): Promise<void> {
-    if (this.disposed || this.resetInProgress) return;
+    if (this.disposed) return;
+    if (this.resetInProgress) {
+      this.pendingWsHintDuringReset = true;
+      return;
+    }
     await this.pullDelta();
   }
 
   /**
-   * CONTRACT §4.1 & §4.2 + GPT Blocker #2:
+   * CONTRACT §4.1 & §4.2 + GPT Blocker #2 & rev 6:
    * Single non-reentrant reset flow:
    * 1. Immediately wipes live state, isolates/clears stale offline pending batches, and invalidates older HTTP responses.
-   * 2. Stages all `mode=full` pages AND the post-snapshot `mode=delta` catch-up into a fresh temporary buffer.
+   * 2. Stages all `mode=full` pages AND post-snapshot `mode=delta` catch-up into a fresh temporary buffer.
    * 3. If catch-up delta returns `resetRequired: true` or a new `syncEpoch`, loops cleanly in-place (ZERO deadlock!).
-   * 4. Atomically publishes the completed snapshot + epoch + cursor once verified.
+   * 4. If a WS `sync:delta` or `sync:hint` arrived while the final `hasMore=false` HTTP response was in flight,
+   *    re-runs catch-up delta from `catchUpCursor` BEFORE atomic publication so live writes are never silently missed!
+   * 5. Atomically publishes the completed snapshot + epoch + cursor once caught up.
    */
   async performFullReset(): Promise<void> {
     if (this.disposed) return;
@@ -236,7 +257,10 @@ export class SyncEngine {
 
     const myOpSeq = ++this.operationSeq;
     this.resetInProgress = true;
+    this.pendingWsWatermarkDuringReset = null;
+    this.pendingWsHintDuringReset = false;
     this.activePullPromise = null;
+    let needsPostPublishPull = false;
 
     this.activeResetPromise = (async () => {
       this.state.isSyncing = true;
@@ -309,13 +333,25 @@ export class SyncEngine {
           }
 
           if (restartRequired || !lockedEpoch) {
+            // Clear stale-epoch WS watermark before restarting on a newer epoch
+            this.pendingWsWatermarkDuringReset = null;
+            this.pendingWsHintDuringReset = false;
             continue;
           }
 
-          // Step 3: Catch-up `mode=delta` from snapshotCursor inside the SAME staging buffer
-          // If resetRequired or epoch shifts during catch-up, simply restart the outer loop (no recursion!)
+          // Step 3: Catch-up `mode=delta` from snapshotCursor inside the SAME staging buffer.
+          // Tracks any WS `sync:delta` / `sync:hint` arriving while HTTP responses are in flight
+          // and catches up BEFORE atomic publish so concurrent writes are never lost on subsequent silence!
           let catchUpCursor = lockedSnapshotCursor ?? cursor;
+          let extraWsCatchUpRounds = 0;
+          const MAX_EXTRA_WS_CATCHUP_ROUNDS = 12;
+
           while (true) {
+            const prevCursor = catchUpCursor;
+            // Clear hint immediately BEFORE issuing delta pull; any WS frame arriving while this
+            // request is in flight will re-arm `pendingWsHintDuringReset = true`!
+            this.pendingWsHintDuringReset = false;
+
             const deltaRes = await this.adapter.syncPull({
               mode: "delta",
               syncEpoch: lockedEpoch,
@@ -339,16 +375,35 @@ export class SyncEngine {
             );
             catchUpCursor = Math.max(catchUpCursor, deltaRes.nextCursor);
 
-            if (!deltaRes.hasMore) {
-              break;
+            if (deltaRes.hasMore) {
+              continue;
             }
+
+            // Re-pull if a WS frame/hint arrived while this final `hasMore=false` request was in flight,
+            // or if a recorded WS watermark is strictly ahead of `catchUpCursor` and server just advanced.
+            const wsArrivedInFlight = this.pendingWsHintDuringReset;
+            const watermarkStillAhead =
+              this.pendingWsWatermarkDuringReset !== null &&
+              this.pendingWsWatermarkDuringReset > catchUpCursor &&
+              catchUpCursor > prevCursor;
+
+            if (wsArrivedInFlight || watermarkStillAhead) {
+              if (extraWsCatchUpRounds < MAX_EXTRA_WS_CATCHUP_ROUNDS) {
+                extraWsCatchUpRounds += 1;
+                continue;
+              }
+              needsPostPublishPull = true;
+            }
+            break;
           }
 
           if (restartRequired) {
+            this.pendingWsWatermarkDuringReset = null;
+            this.pendingWsHintDuringReset = false;
             continue;
           }
 
-          // Step 4: Atomically publish staging snapshot + committed epoch & cursor
+          // Step 4: Atomically publish staging snapshot + committed epoch & cursor (zero await before handoff!)
           if (this.disposed || myOpSeq !== this.operationSeq) return;
           this.state.conversations = staging.conversations;
           this.state.messagesByConversation = staging.messagesByConversation;
@@ -359,6 +414,8 @@ export class SyncEngine {
           break;
         }
       } finally {
+        this.pendingWsWatermarkDuringReset = null;
+        this.pendingWsHintDuringReset = false;
         if (!this.disposed && myOpSeq === this.operationSeq) {
           this.state.isSyncing = false;
           this.resetInProgress = false;
@@ -368,6 +425,10 @@ export class SyncEngine {
           this.resetInProgress = false;
           this.activeResetPromise = null;
         }
+      }
+
+      if (needsPostPublishPull && !this.disposed && myOpSeq === this.operationSeq) {
+        await this.pullDelta();
       }
     })();
 

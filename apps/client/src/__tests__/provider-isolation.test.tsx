@@ -213,14 +213,14 @@ describe("SharedProviderView isolation, Direct Credential Secure Storage, Origin
       ),
     ).toBeNull();
 
-    // Updating baseUrl to a different origin without re-entering key MUST invalidate the old key
+    // Updating baseUrl to a different authorized origin without re-entering key MUST invalidate the old key
     await useAppStore.getState().saveOwnProvider(
       {
         id: createdProv.id,
         name: createdProv.name,
         kind: "anthropic",
         routeMode: "direct",
-        baseUrl: "https://new-endpoint.example",
+        baseUrl: "https://openrouter.ai/api/v1",
         models: createdProv.models,
         sharedWithMembers: false,
         sharedModelIds: [],
@@ -229,7 +229,25 @@ describe("SharedProviderView isolation, Direct Credential Secure Storage, Origin
     );
     expect(localDirectKeyVault.getBoundCredential(adminUser.id, createdProv.id)).toBeNull();
 
-    // Even if a caller directly passes an old credential with mismatched confirmedOrigin, streamDirectUpstream refuses before fetch!
+    // Attempting to save a direct provider pointing to an unauthorized external origin on Web build MUST throw before upsert!
+    upsertSpy.mockClear();
+    await expect(
+      useAppStore.getState().saveOwnProvider(
+        {
+          name: "Unlisted Custom Gateway",
+          kind: "openai_compatible",
+          routeMode: "direct",
+          baseUrl: "https://unlisted-custom-gateway.example/v1",
+          models: createdProv.models,
+          sharedWithMembers: false,
+          sharedModelIds: [],
+        },
+        "sk-synth-unlisted-000",
+      ),
+    ).rejects.toThrow(/CSP/);
+    expect(upsertSpy).not.toHaveBeenCalled();
+
+    // Even if a caller directly passes a credential with mismatched confirmedOrigin, streamDirectUpstream refuses before fetch!
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     const realAdapter = new RealBackendAdapter("https://app.omnispark.example");
     const req: ProxyChatRequest = {
@@ -240,7 +258,7 @@ describe("SharedProviderView isolation, Direct Credential Secure Storage, Origin
     };
     const events = [];
     for await (const ev of realAdapter.streamChat(
-      { ...createdProv, baseUrl: "https://attacker.example" },
+      { ...createdProv, baseUrl: "https://openrouter.ai/api/v1" },
       req,
       new AbortController().signal,
       {
@@ -253,6 +271,66 @@ describe("SharedProviderView isolation, Direct Credential Secure Storage, Origin
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(events).toHaveLength(1);
     expect(events[0]?.type).toBe("error");
+
+    // Unauthorized external origin on Web build is ALSO blocked before fetch even if confirmedOrigin matches!
+    const unlistedEvents = [];
+    for await (const ev of realAdapter.streamChat(
+      {
+        ...createdProv,
+        kind: "openai_compatible",
+        baseUrl: "https://unlisted-custom-gateway.example/v1",
+      },
+      req,
+      new AbortController().signal,
+      {
+        apiKey: "sk-synth-unlisted-000",
+        confirmedOrigin: "https://unlisted-custom-gateway.example",
+      },
+    )) {
+      unlistedEvents.push(ev);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(unlistedEvents).toHaveLength(1);
+    expect(unlistedEvents[0]?.type).toBe("error");
+    if (unlistedEvents[0]?.type === "error") {
+      expect(unlistedEvents[0].code).toBe("upstream_bad_request");
+    }
+
+    // Authorized Web direct origin (`https://api.openai.com`) succeeds cleanly with manual redirect & omit credentials!
+    const okStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const enc = new TextEncoder();
+        controller.enqueue(
+          enc.encode('data: {"choices":[{"delta":{"content":"Hello Direct"}}]}\n\n'),
+        );
+        controller.enqueue(enc.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    });
+    fetchSpy.mockResolvedValueOnce(new Response(okStream, { status: 200 }));
+    const okEvents = [];
+    for await (const ev of realAdapter.streamChat(
+      {
+        ...createdProv,
+        kind: "openai_compatible",
+        baseUrl: "https://api.openai.com/v1",
+      },
+      req,
+      new AbortController().signal,
+      {
+        apiKey: "sk-openai-authorized-synth-01",
+        confirmedOrigin: "https://api.openai.com",
+      },
+    )) {
+      okEvents.push(ev);
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0]![1]?.redirect).toBe("manual");
+    expect(fetchSpy.mock.calls[0]![1]?.credentials).toBe("omit");
+    expect(okEvents.some((e) => e.type === "delta" && e.text === "Hello Direct")).toBe(
+      true,
+    );
+    expect(okEvents.some((e) => e.type === "done")).toBe(true);
   });
 
   it("enforces redirect: 'manual' and rejects 302 redirects so x-goog-api-key / x-api-key / Authorization never forward cross-origin", async () => {

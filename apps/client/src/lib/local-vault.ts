@@ -149,6 +149,22 @@ export function defaultDirectBaseUrl(kind: ProviderKind): string {
 }
 
 /**
+ * Exact direct upstream origins authorized in production Web CSP (`index.html` & server `static.ts`).
+ * Custom third-party direct origins are blocked in Web builds (use `vps_proxy` or M3 native builds).
+ */
+export const AUTHORIZED_WEB_DIRECT_ORIGINS = [
+  "https://api.openai.com",
+  "https://generativelanguage.googleapis.com",
+  "https://api.anthropic.com",
+  "https://openrouter.ai",
+] as const;
+
+export function isAuthorizedWebDirectOrigin(origin: string | null): boolean {
+  if (!origin) return false;
+  return (AUTHORIZED_WEB_DIRECT_ORIGINS as readonly string[]).includes(origin);
+}
+
+/**
  * Resolves and validates the canonical origin (`scheme://host[:port]`) for a direct upstream URL.
  * Rejects malformed URLs, non-http(s) protocols, and embedded credentials.
  */

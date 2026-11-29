@@ -29,6 +29,7 @@ import {
 } from "../lib/attachments.js";
 import {
   generatePkcePair,
+  isAuthorizedWebDirectOrigin,
   legAOAuthVault,
   localDirectKeyVault,
   resolveProviderUpstreamOrigin,
@@ -225,6 +226,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     }
 
     const bootGen = ++sessionGeneration;
+    currentAdapter.advanceSessionGeneration();
     get().streamingAbort?.abort();
     activeWsHandle?.disconnect();
     activeWsHandle = null;
@@ -367,8 +369,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   },
 
   async completeAuthenticatedSession(user, deviceId) {
-    // Advance session generation and immediately dispose previous stream/WS/SyncEngine (GPT Blocker #1)
+    // Advance session generation and immediately dispose previous stream/WS/SyncEngine + adapter fetches (GPT Blocker #1 & rev 6)
     const myGen = ++sessionGeneration;
+    currentAdapter.advanceSessionGeneration();
     get().streamingAbort?.abort();
     activeWsHandle?.disconnect();
     activeWsHandle = null;
@@ -529,7 +532,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
   async loginWithAccessKey(accessKey, deviceName) {
     const { capabilities } = get();
-    const loginGen = sessionGeneration;
+    const loginGen = ++sessionGeneration;
     const res = await currentAdapter.loginWithAccessKey({
       accessKey: accessKey.trim(),
       deviceName: deviceName.trim() || `${capabilities.platform.toUpperCase()} Client`,
@@ -577,6 +580,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   async switchMockAccountRole(role) {
     if (!currentAdapter.isMock) return;
     sessionGeneration += 1;
+    currentAdapter.advanceSessionGeneration();
     get().streamingAbort?.abort();
     activeWsHandle?.disconnect();
     activeWsHandle = null;
@@ -1517,6 +1521,15 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     const myGen = sessionGeneration;
     const myUserId = get().user?.id;
     if (!myUserId) return;
+
+    if (req.routeMode === "direct" && !nativeBridge.isNativeTauri()) {
+      const candidateOrigin = resolveProviderUpstreamOrigin(req.kind, req.baseUrl);
+      if (!isAuthorizedWebDirectOrigin(candidateOrigin)) {
+        throw new Error(
+          "当前 Web 构建受 CSP 限制，直连模式仅支持官方上游域名（OpenAI / Gemini / Anthropic / OpenRouter）；自定义地址请使用 vps_proxy 模式",
+        );
+      }
+    }
 
     // CONTRACT §1.2 & §3.1: Strip `apiKey` completely when `routeMode === 'direct'`!
     const sanitizedReq: UpsertProviderRequest =

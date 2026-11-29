@@ -390,4 +390,195 @@ describe("Cross-account cache & async callback isolation (GPT Blocker #1)", () =
     expect(useAppStore.getState().sync.conversations["conv-after-revoke"]).toBeUndefined();
     expect(sessionStorageVault.getSyncSnapshot(userA.id)).toBeNull();
   });
+
+  it("RealBackendAdapter discards delayed 401 from Session A after switching to Session B without refreshing, retrying with Session B creds, or purging Session B", async () => {
+    const { RealBackendAdapter } = await import("../services/index.js");
+    const adapter = new RealBackendAdapter("https://api.omnispark.test");
+
+    sessionStorageVault.setNativeTokens({
+      accessToken: "tok-alpha-old",
+      refreshToken: "rt-alpha-old",
+      expiresAt: Date.now() + 900_000,
+      deviceId: "dev-alpha",
+      user: userA,
+    });
+
+    const delayed401 = createDeferred<Response>();
+    const fetchCalls: Array<{ url: string; auth: string | null }> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        fetchCalls.push({ url, auth: headers.Authorization ?? null });
+        if (url.endsWith("/api/providers") && headers.Authorization === "Bearer tok-alpha-old") {
+          return delayed401.promise;
+        }
+        return new Response(JSON.stringify({ providers: [] }), { status: 200 });
+      }),
+    );
+
+    // 1. Session A starts GET /api/providers
+    const staleProvidersTask = adapter.listProviders();
+    await Promise.resolve();
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]!.auth).toBe("Bearer tok-alpha-old");
+
+    // 2. Switch to Session B -> advances adapter session generation & sets Session B tokens
+    adapter.advanceSessionGeneration();
+    sessionStorageVault.setNativeTokens({
+      accessToken: "tok-beta-active",
+      refreshToken: "rt-beta-active",
+      expiresAt: Date.now() + 900_000,
+      deviceId: "dev-beta",
+      user: userB,
+    });
+
+    // 3. Delayed 401 response arrives for Session A's old request (even if transport ignores abort signal)
+    delayed401.resolve(
+      new Response(
+        JSON.stringify({
+          error: { code: "unauthorized", message: "Expired token", retryable: false },
+        }),
+        { status: 401 },
+      ),
+    );
+
+    await expect(staleProvidersTask).rejects.toMatchObject({
+      code: "session_superseded",
+    });
+
+    // ZERO /refresh call, ZERO retry with Session B's token, and Session B's tokens remain intact!
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls.some((c) => c.url.includes("/refresh"))).toBe(false);
+    expect(sessionStorageVault.getNativeTokens()?.accessToken).toBe("tok-beta-active");
+  });
+
+  it("RealBackendAdapter discards delayed refreshSession response from Session A after switching to Session B", async () => {
+    const { RealBackendAdapter } = await import("../services/index.js");
+    const adapter = new RealBackendAdapter("https://api.omnispark.test");
+
+    sessionStorageVault.setNativeTokens({
+      accessToken: "tok-alpha-old-1234567890",
+      refreshToken: "rt-alpha-old-1234567890abcdef",
+      expiresAt: Date.now() + 900_000,
+      deviceId: "dev-alpha",
+      user: userA,
+    });
+
+    const delayedRefreshA = createDeferred<Response>();
+    let refreshFetchStarted = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith("/api/auth/refresh")) {
+          refreshFetchStarted = true;
+          return delayedRefreshA.promise;
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }),
+    );
+
+    // 1. Session A starts refreshSession
+    const staleRefreshTask = adapter.refreshSession();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(refreshFetchStarted).toBe(true);
+
+    // 2. Switch to Session B before refresh finishes
+    adapter.advanceSessionGeneration();
+    sessionStorageVault.setNativeTokens({
+      accessToken: "tok-beta-fresh-1234567890",
+      refreshToken: "rt-beta-fresh-1234567890abcdef",
+      expiresAt: Date.now() + 900_000,
+      deviceId: "dev-beta",
+      user: userB,
+    });
+
+    // 3. Late refresh response for Session A resolves -> MUST NOT overwrite Session B's tokens!
+    delayedRefreshA.resolve(
+      new Response(
+        JSON.stringify({
+          accessToken: "tok-alpha-rotated-stale-1234567890",
+          refreshToken: "rt-alpha-rotated-stale-1234567890",
+          expiresAt: Date.now() + 900_000,
+          deviceId: "dev-alpha",
+          user: userA,
+        }),
+        { status: 200 },
+      ),
+    );
+
+    await expect(staleRefreshTask).rejects.toMatchObject({
+      code: "session_superseded",
+    });
+    expect(sessionStorageVault.getNativeTokens()?.accessToken).toBe(
+      "tok-beta-fresh-1234567890",
+    );
+    expect(sessionStorageVault.getNativeTokens()?.user.id).toBe(userB.id);
+  });
+
+  it("RealBackendAdapter serializes Web Cookie logout before subsequent login and never wipes new session in logout finally", async () => {
+    const { RealBackendAdapter } = await import("../services/index.js");
+    const adapter = new RealBackendAdapter("https://api.omnispark.test");
+
+    sessionStorageVault.setWebSession({
+      user: userA,
+      deviceId: "dev-alpha-web",
+      expiresAt: Date.now() + 900_000,
+    });
+
+    const delayedLogout = createDeferred<Response>();
+    const wireOrder: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith("/api/auth/logout")) {
+          wireOrder.push("POST /api/auth/logout");
+          return delayedLogout.promise;
+        }
+        if (url.endsWith("/api/auth/key/login")) {
+          wireOrder.push("POST /api/auth/key/login");
+          return new Response(
+            JSON.stringify({
+              user: userB,
+              deviceId: "dev-beta-web",
+              expiresAt: Date.now() + 900_000,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }),
+    );
+
+    // 1. Start slow Web Cookie logout for Session A
+    const logoutTask = adapter.logout();
+    // Local session is wiped synchronously BEFORE wire logout completes
+    expect(sessionStorageVault.getWebSession()).toBeNull();
+
+    // 2. Immediately start Web Cookie login for Session B while logout HTTP is still in flight
+    const loginBTask = adapter.loginWithAccessKey({
+      accessKey: "omni_synth_beta_key_1234567890",
+      deviceName: "Beta Browser",
+      platform: "web",
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    // Serialized Web Cookie transition: login MUST wait until logout settles so Set-Cookie cannot race!
+    expect(wireOrder).toEqual(["POST /api/auth/logout"]);
+
+    // 3. Finish logout -> login proceeds strictly afterward and Session B survives intact!
+    delayedLogout.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+
+    const [, sessionB] = await Promise.all([logoutTask, loginBTask]);
+    expect(wireOrder).toEqual(["POST /api/auth/logout", "POST /api/auth/key/login"]);
+    expect(sessionB.user.id).toBe(userB.id);
+    expect(sessionStorageVault.getWebSession()?.user.id).toBe(userB.id);
+  });
 });

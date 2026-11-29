@@ -90,12 +90,16 @@ export interface BackupResult {
 export interface OmniSparkBackendAdapter {
   readonly isMock: boolean;
 
+  /* Session Generation & In-Flight Abort Lifecycle */
+  advanceSessionGeneration(): number;
+  getSessionGeneration(): number;
+
   /* Auth & Sessions */
   getMe(): Promise<SessionEstablishResult | null>;
   buildOAuthStartUrl(provider: OAuthProvider, query: OAuthStartQuery): string;
   exchangeAppOAuth(req: AppOAuthExchangeRequest): Promise<SessionEstablishResult>;
   loginWithAccessKey(req: AccessKeyLoginRequest): Promise<SessionEstablishResult>;
-  refreshSession(): Promise<SessionEstablishResult>;
+  refreshSession(expectedGen?: number): Promise<SessionEstablishResult>;
   logout(): Promise<void>;
   listDevices(): Promise<DeviceSessionView[]>;
   revokeDevice(deviceId: string): Promise<void>;

@@ -371,6 +371,101 @@ describe("SyncEngine CONTRACT §4 state machine & GPT Blocker #2 regression suit
     expect(finalSnap.conversations["c-ws-mid"]).toBeUndefined();
   });
 
+  it("catches up a WS delta arriving while the final hasMore=false catch-up HTTP response is in flight, even with total silence afterward", async () => {
+    const firstCatchUpDeferred = createDeferred<SyncPullResponse>();
+    let deltaCalls = 0;
+
+    const syncPull = vi.fn(async (q: SyncPullQuery): Promise<SyncPullResponse> => {
+      if (q.mode === "full") {
+        return {
+          mode: "full",
+          syncEpoch: "epoch-race",
+          snapshotCursor: 30,
+          nextCursor: 30,
+          minValidCursor: 0,
+          resetRequired: false,
+          serverTime: 1_700_000_450_000,
+          hasMore: false,
+          conversations: [makeChatConv("c-snapshot-30", 30, "Snapshot Base")],
+          messages: [],
+          preferences: null,
+        };
+      }
+
+      deltaCalls += 1;
+      if (deltaCalls === 1) {
+        // First catch-up request already took its server snapshot at cursor 30 (hasMore=false),
+        // but response delivery is delayed while a newer write at cursor 31 emits a WS frame!
+        expect(q.cursor).toBe(30);
+        return firstCatchUpDeferred.promise;
+      }
+
+      // Second catch-up triggered automatically before handoff retrieves cursor 31!
+      expect(q.cursor).toBe(30);
+      return {
+        mode: "delta",
+        syncEpoch: "epoch-race",
+        snapshotCursor: null,
+        nextCursor: 31,
+        minValidCursor: 0,
+        resetRequired: false,
+        serverTime: 1_700_000_450_500,
+        hasMore: false,
+        conversations: [makeChatConv("c-live-31", 31, "Arrived During Final Catchup")],
+        messages: [],
+        preferences: null,
+      };
+    });
+
+    const engine = new SyncEngine({ syncPull, syncPush: vi.fn() }, () => undefined);
+    const resetTask = engine.performFullReset();
+
+    // Advance microtasks until full pull finishes and first catch-up delta (cursor=30) is in flight
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(deltaCalls).toBe(1);
+
+    // WS frame for cursor 31 arrives BEFORE the in-flight hasMore=false (cursor=30) response lands!
+    await engine.handleWsDelta({
+      type: "sync:delta",
+      fromCursor: 30,
+      cursor: 31,
+      conversations: [makeChatConv("c-live-31", 31, "Arrived During Final Catchup")],
+      messages: [],
+      preferences: null,
+    });
+    // Still staged (not leaked early to live state)
+    expect(engine.getSnapshot().localCursor).toBe(0);
+
+    // Now deliver the stale-snapshot hasMore=false response (cursor=30) and send NO more WS frames!
+    firstCatchUpDeferred.resolve({
+      mode: "delta",
+      syncEpoch: "epoch-race",
+      snapshotCursor: null,
+      nextCursor: 30,
+      minValidCursor: 0,
+      resetRequired: false,
+      serverTime: 1_700_000_450_100,
+      hasMore: false,
+      conversations: [],
+      messages: [],
+      preferences: null,
+    });
+
+    await resetTask;
+
+    // Engine MUST have performed one more catch-up pull and published cursor 31 with c-live-31 intact!
+    expect(deltaCalls).toBe(2);
+    const finalSnap = engine.getSnapshot();
+    expect(finalSnap.localEpoch).toBe("epoch-race");
+    expect(finalSnap.localCursor).toBe(31);
+    expect(finalSnap.conversations["c-snapshot-30"]?.title).toBe("Snapshot Base");
+    expect(finalSnap.conversations["c-live-31"]?.title).toBe(
+      "Arrived During Final Catchup",
+    );
+  });
+
   it("freezes pending batch (syncEpoch, lastSyncedCursor, idempotencyKey) across cursor advances and replays exact batch on retry", async () => {
     const pushRequests: SyncPushRequest[] = [];
     let failFirstPush = true;

@@ -833,6 +833,11 @@ const ProvidersManagementSection: React.FC = () => {
               placeholder="https://api.openai.com/v1"
               className="w-full rounded-lg border border-line bg-canvas-surface px-2.5 py-1.5 font-mono text-ink"
             />
+            {routeMode === "direct" && !nativeBridge.isNativeTauri() ? (
+              <p className="mt-1 text-[11px] text-ink-muted">
+                Web 构建受严格 CSP 保护，直连仅支持官方域名（OpenAI / Gemini / Anthropic / OpenRouter）；自定义网关请改选 vps_proxy。
+              </p>
+            ) : null}
           </div>
 
           <div>
