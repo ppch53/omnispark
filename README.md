@@ -31,13 +31,13 @@
 ```text
 omnispark/
 ├── packages/
-│   └── shared/          # [三方共建契约] Zod Schema、REST/WS/Tauri IPC 协议与共享类型
+│   └── shared/          # [三方共建契约] Zod Schema、REST/WS/Tauri IPC 协议与共享 LLM 适配器 (src/llm/)
 ├── apps/
-│   ├── client/          # [前端: Gemini / Antigravity] React + Tiptap + Tailwind UI
+│   ├── client/          # [前端: Frontend Gemini] React + Tiptap + Tailwind UI
 │   │   └── src-tauri/   # [原生外壳: Claude] Rust + macOS NSPanel + Android PROCESS_TEXT + iOS SideStore
 │   └── server/          # [后端: Claude] Hono + WebSocket + SQLite(WAL) + OAuth + Proxy + SearXNG + R2
 ├── deploy/              # [部署: Claude] VPS docker-compose.yml + SearXNG 配置 + .env.example
-└── docs/                # 架构与接口契约文档（审校与验收: GPT）
+└── docs/                # 架构与接口契约文档（安全评审与验收: GPT）
 ```
 
 ## 快速开发命令

@@ -1,10 +1,6 @@
 import { z } from "zod";
-
-/** 划词临时记录保留时长：7 天（毫秒） */
-export const SELECTION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-
-export const PlatformSchema = z.enum(["macos", "android", "ios", "web"]);
-export type Platform = z.infer<typeof PlatformSchema>;
+import { PlatformSchema, SafeHttpUrlSchema } from "./common.js";
+import { RichDocJsonSchema } from "./rich-text.js";
 
 export const UserRoleSchema = z.enum(["admin", "member"]);
 export type UserRole = z.infer<typeof UserRoleSchema>;
@@ -13,7 +9,7 @@ export const UserSchema = z.object({
   id: z.string().min(1),
   email: z.string().email().nullable(),
   displayName: z.string().min(1).max(64),
-  avatarUrl: z.string().url().nullable(),
+  avatarUrl: SafeHttpUrlSchema.nullable(),
   role: UserRoleSchema,
   disabled: z.boolean().default(false),
   createdAt: z.number().int().nonnegative(),
@@ -37,33 +33,60 @@ export const ModelOptionSchema = z.object({
   supportsVision: z.boolean().default(false),
   supportsNativeWebSearch: z.boolean().default(false),
   supportsReasoning: z.boolean().default(false),
+  defaultMaxOutputTokens: z.number().int().positive().max(262_144).optional(),
 });
 export type ModelOption = z.infer<typeof ModelOptionSchema>;
 
 /**
- * 面向客户端返回的渠道视图：
- * - 对于用户自建渠道：返回 hasApiKey 与 apiKeyHint（仅末4位），绝不返回完整明文 Key（直连模式本地缓存除外）
- * - 对于管理员共享给子号的虚拟渠道（isShared = true）：绝不暴露 baseUrl 与任何 Key 信息，强制走 vps_proxy
+ * 严格的渠道响应辨别联合类型（落实 GPT §7.3）：
+ * - OwnProviderView (isShared: false): 用户自建渠道视图
+ * - SharedProviderView (isShared: true): 管理员共享给 member 的只读虚拟视图，
+ *   物理结构上不包含 baseUrl / hasApiKey / apiKeyHint / sharedWithMembers / sharedModelIds，
+ *   且 routeMode 强制固定为 'vps_proxy'，models 仅包含管理员授权的子集。
  */
-export const ProviderViewSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1).max(64),
-  kind: ProviderKindSchema,
-  isShared: z.boolean(),
-  routeMode: ProviderRouteModeSchema,
-  baseUrl: z.string().url().nullable(),
-  hasApiKey: z.boolean(),
-  apiKeyHint: z.string().max(16).nullable(),
-  models: z.array(ModelOptionSchema),
-  /** 仅管理员自己的渠道可配置是否共享给子号及允许的模型列表 */
-  sharedWithMembers: z.boolean().default(false),
-  sharedModelIds: z.array(z.string()).default([]),
-  updatedAt: z.number().int().nonnegative(),
-});
+export const OwnProviderViewSchema = z
+  .object({
+    id: z.string().min(1),
+    name: z.string().min(1).max(64),
+    kind: ProviderKindSchema,
+    isShared: z.literal(false),
+    routeMode: ProviderRouteModeSchema,
+    /** null 表示使用官方默认上游地址 */
+    baseUrl: SafeHttpUrlSchema.nullable(),
+    /** direct 模式下服务端不托管 Key，hasApiKey 为 false；vps_proxy 模式下表示服务端是否已加密保存 Key */
+    hasApiKey: z.boolean(),
+    apiKeyHint: z.string().max(16).nullable(),
+    models: z.array(ModelOptionSchema).min(1),
+    /** 仅 admin 可开启共享及指定授权模型列表 */
+    sharedWithMembers: z.boolean().default(false),
+    sharedModelIds: z.array(z.string()).default([]),
+    updatedAt: z.number().int().nonnegative(),
+  })
+  .strict();
+export type OwnProviderView = z.infer<typeof OwnProviderViewSchema>;
+
+export const SharedProviderViewSchema = z
+  .object({
+    id: z.string().min(1),
+    name: z.string().min(1).max(64),
+    kind: ProviderKindSchema,
+    isShared: z.literal(true),
+    routeMode: z.literal("vps_proxy"),
+    /** 仅包含管理员已授权给子号的模型列表 */
+    models: z.array(ModelOptionSchema).min(1),
+    updatedAt: z.number().int().nonnegative(),
+  })
+  .strict();
+export type SharedProviderView = z.infer<typeof SharedProviderViewSchema>;
+
+export const ProviderViewSchema = z.discriminatedUnion("isShared", [
+  OwnProviderViewSchema,
+  SharedProviderViewSchema,
+]);
 export type ProviderView = z.infer<typeof ProviderViewSchema>;
 
 export const SelectionPresetSchema = z.object({
-  id: z.string().min(1),
+  id: z.string().min(1).max(64),
   label: z.string().min(1).max(24),
   icon: z.string().max(8),
   systemPrompt: z.string().min(1).max(2000),
@@ -135,8 +158,15 @@ export const UserPreferencesSchema = z.object({
   macSelectionToolbarEnabled: z.boolean().default(true),
   macSelectionAppBlacklist: z
     .array(z.string())
-    .default(["com.apple.Terminal", "com.googlecode.iterm2"]),
+    .default([
+      "com.apple.Terminal",
+      "com.googlecode.iterm2",
+      "com.1password.1password",
+      "com.apple.keychainaccess",
+    ]),
   selectionPresets: z.array(SelectionPresetSchema).default(DEFAULT_SELECTION_PRESETS),
+  /** 服务端单调递增同步版本号（只读） */
+  version: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
 });
 export type UserPreferences = z.infer<typeof UserPreferencesSchema>;
@@ -145,34 +175,42 @@ export const ConversationTypeSchema = z.enum(["chat", "selection"]);
 export type ConversationType = z.infer<typeof ConversationTypeSchema>;
 
 export const ConversationSchema = z.object({
-  id: z.string().min(1),
+  id: z.string().min(1).max(64),
   type: ConversationTypeSchema,
   title: z.string().max(200),
   providerId: z.string().nullable(),
   modelId: z.string().nullable(),
   pinned: z.boolean().default(false),
-  /** 仅 type === 'selection' 时有值（默认创建后 +7 天）；转正续聊后置为 null */
+  /** 服务端根据服务端时钟赋值；仅 type === 'selection' 时非空，转正后置 null */
   expiresAt: z.number().int().nonnegative().nullable(),
   promotedAt: z.number().int().nonnegative().nullable().default(null),
   sourcePlatform: PlatformSchema.nullable().default(null),
   sourceApp: z.string().max(120).nullable().default(null),
   selectionPresetId: z.string().nullable().default(null),
+  /** 服务端单调递增同步版本号（只读，每行唯一递增） */
+  version: z.number().int().nonnegative(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
   deletedAt: z.number().int().nonnegative().nullable().default(null),
+  /** 非空表示该墓碑由 7 天 TTL 到期自动清理产生（用于 UI 区分手动删除与到期清理） */
+  purgedAt: z.number().int().nonnegative().nullable().default(null),
 });
 export type Conversation = z.infer<typeof ConversationSchema>;
 
 export const AttachmentKindSchema = z.enum(["image", "document"]);
 export type AttachmentKind = z.infer<typeof AttachmentKindSchema>;
 
+export const AttachmentStatusSchema = z.enum(["pending", "ready", "deleted"]);
+export type AttachmentStatus = z.infer<typeof AttachmentStatusSchema>;
+
 export const AttachmentSchema = z.object({
-  id: z.string().min(1),
+  id: z.string().min(1).max(64),
   kind: AttachmentKindSchema,
+  status: AttachmentStatusSchema,
   filename: z.string().min(1).max(255),
   mimeType: z.string().min(1).max(128),
   sizeBytes: z.number().int().nonnegative(),
-  /** R2 对象标识（服务端按 userId 校验归属后再签发临时读取 URL） */
+  /** R2 对象标识由服务端权威管理，前端读取文件走 GET /api/attachments/:id/url */
   r2Key: z.string().nullable(),
   /** 文档类附件（PDF/DOCX/TXT/MD）提取的纯文本，用于轻量上下文注入 */
   extractedText: z.string().max(120_000).nullable().default(null),
@@ -183,10 +221,10 @@ export type Attachment = z.infer<typeof AttachmentSchema>;
 
 export const WebCitationSchema = z.object({
   index: z.number().int().positive(),
-  title: z.string().min(1),
-  url: z.string().url(),
-  domain: z.string().min(1),
-  snippet: z.string(),
+  title: z.string().min(1).max(500),
+  url: SafeHttpUrlSchema,
+  domain: z.string().min(1).max(255),
+  snippet: z.string().max(2000),
   fetchedExcerpt: z.string().max(4000).nullable().default(null),
 });
 export type WebCitation = z.infer<typeof WebCitationSchema>;
@@ -204,13 +242,13 @@ export const MessageStatusSchema = z.enum(["streaming", "done", "error"]);
 export type MessageStatus = z.infer<typeof MessageStatusSchema>;
 
 export const MessageSchema = z.object({
-  id: z.string().min(1),
-  conversationId: z.string().min(1),
+  id: z.string().min(1).max(64),
+  conversationId: z.string().min(1).max(64),
   role: MessageRoleSchema,
   /** 发给大模型的标准 Markdown 内容 */
   contentMarkdown: z.string(),
-  /** 可选：Tiptap WYSIWYG 富文本 JSON AST，用于精准还原用户输入排版 */
-  richDocJson: z.record(z.string(), z.unknown()).nullable().default(null),
+  /** 经过严格白名单校验的 Tiptap WYSIWYG 富文本 JSON AST */
+  richDocJson: RichDocJsonSchema.nullable().default(null),
   /** 回复内划词触发的局部引用追问片段 */
   quote: MessageQuoteSchema.nullable().default(null),
   attachments: z.array(AttachmentSchema).default([]),
@@ -221,6 +259,8 @@ export const MessageSchema = z.object({
   modelId: z.string().nullable().default(null),
   status: MessageStatusSchema.default("done"),
   errorMessage: z.string().nullable().default(null),
+  /** 服务端单调递增同步版本号（只读） */
+  version: z.number().int().nonnegative(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
   deletedAt: z.number().int().nonnegative().nullable().default(null),
