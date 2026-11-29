@@ -1,0 +1,84 @@
+# OmniSpark self-hosted deployment.
+#
+# Egress isolation note: docker networks cannot fully block a container from
+# reaching cloud metadata endpoints or RFC1918 hosts on the host network.
+# Apply the host-level DOCKER-USER iptables rules in egress-firewall.example.sh
+# (drops traffic from the server's edge subnet to 169.254.169.254, RFC1918,
+# 100.64/10 and the host itself). The SSRF-safe outbound client in the server
+# is the primary defense; those rules are defense-in-depth.
+
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    env_file: .env
+    environment:
+      SQLITE_PATH: /data/omnispark.db
+      SEARXNG_INTERNAL_URL: http://searxng:8080
+      HOST: 0.0.0.0
+    volumes:
+      - omnispark-data:/data
+    ports:
+      # reverse proxy on the host terminates TLS; never expose publicly
+      - 127.0.0.1:8787:8787
+    networks:
+      - edge
+      - internal
+    depends_on:
+      searxng:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  searxng:
+    # pinned to a dated tag published 2026-11-21 (>7 days before pinning)
+    image: searxng/searxng:2026.11.21-c6ee3e9fd
+    # NO ports: reachable only from the server over the internal network
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET}
+      SEARXNG_BASE_URL: http://searxng:8080/
+    networks:
+      - internal
+      - searxng-egress
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+networks:
+  # server <-> searxng only; no internet access at all
+  internal:
+    internal: true
+  # server egress (upstream LLM APIs) + host port publishing
+  edge:
+    driver: bridge
+  # searxng egress to upstream search engines only
+  searxng-egress:
+    driver: bridge
+
+volumes:
+  omnispark-data:
