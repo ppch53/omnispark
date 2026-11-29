@@ -6,3 +6,4 @@ export * from "./sync.js";
 export * from "./api.js";
 export * from "./ws.js";
 export * from "./tauri-ipc.js";
+export * from "./llm/index.js";
