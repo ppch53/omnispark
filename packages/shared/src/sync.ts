@@ -40,8 +40,9 @@ export type SyncPullResponse = z.infer<typeof SyncPullResponseSchema>;
 
 /**
  * 客户端仅可写白名单字段（落实 GPT §7.7 & Claude §8.1-c/e）：
- * 禁止客户端传入 expiresAt / promotedAt / purgedAt / version；
- * createType 仅在新建时生效，服务端强制计算 selection TTL 且禁止通过 push 在 selection <-> chat 之间篡改。
+ * - 禁止客户端传入 expiresAt / promotedAt / purgedAt / version；
+ * - createType 仅在新建时生效，服务端强制计算 selection TTL 且禁止通过 push 在 selection <-> chat 之间篡改；
+ * - 墓碑不可撤销：一旦服务端行 deletedAt/purgedAt 非空，任何旧推送（包括 deletedAt: null）一律拒绝，绝不复活记录。
  */
 export const ConversationPatchSchema = z
   .object({
@@ -58,7 +59,7 @@ export const ConversationPatchSchema = z
     sourceApp: z.string().max(120).nullable().optional(),
     selectionPresetId: z.string().nullable().optional(),
     updatedAt: z.number().int().nonnegative(),
-    /** 软删除时间戳；非空表示用户主动删除（删除优先于修改） */
+    /** 软删除时间戳；非空表示用户主动删除（删除优先于修改且墓碑不可撤销） */
     deletedAt: z.number().int().nonnegative().nullable().optional(),
   })
   .strict();
@@ -66,7 +67,8 @@ export type ConversationPatch = z.infer<typeof ConversationPatchSchema>;
 
 /**
  * 消息客户端可写 Patch：
- * 附件只能传 attachmentIds（由服务端核验属主与 ready 状态并回填权威 Attachment 元数据，杜绝伪造 r2Key）。
+ * - conversationId 创建后不可修改（修改既有消息的 conversationId 将被服务端以 reason='invalid' 拒绝）；
+ * - 附件只能传 attachmentIds（由服务端核验属主与 ready 状态并回填权威 Attachment 元数据，杜绝伪造 r2Key）。
  */
 export const MessagePatchSchema = z
   .object({
@@ -122,6 +124,16 @@ export const SyncPushRequestSchema = z.object({
 });
 export type SyncPushRequest = z.infer<typeof SyncPushRequestSchema>;
 
+export const SyncNonConflictRejectionReasonSchema = z.enum([
+  "forbidden",
+  "not_found",
+  "invalid",
+  "expired",
+]);
+export type SyncNonConflictRejectionReason = z.infer<
+  typeof SyncNonConflictRejectionReasonSchema
+>;
+
 export const SyncRejectionReasonSchema = z.enum([
   "conflict",
   "forbidden",
@@ -131,25 +143,45 @@ export const SyncRejectionReasonSchema = z.enum([
 ]);
 export type SyncRejectionReason = z.infer<typeof SyncRejectionReasonSchema>;
 
-export const SyncRejectedItemSchema = z.discriminatedUnion("entity", [
-  z.object({
-    entity: z.literal("conversation"),
-    id: z.string(),
-    reason: SyncRejectionReasonSchema,
-    current: ConversationSchema.nullable(),
-  }),
-  z.object({
-    entity: z.literal("message"),
-    id: z.string(),
-    reason: SyncRejectionReasonSchema,
-    current: MessageSchema.nullable(),
-  }),
-  z.object({
-    entity: z.literal("preferences"),
-    id: z.literal("preferences"),
-    reason: SyncRejectionReasonSchema,
-    current: UserPreferencesSchema.nullable(),
-  }),
+/**
+ * 严格的拒绝项结构（落实 GPT rev 6 Comment 6）：
+ * - 越权（forbidden）、不存在（not_found）、非法（invalid）与已过期（expired）严禁携带 current（强制为 null），
+ *   彻底杜绝跨账号 probing 泄露他人数据或回显已过期不可读内容；
+ * - 仅同属主有效记录的 conflict 冲突才允许返回服务端权威 current 副本供客户端对账。
+ */
+export const SyncRejectedItemSchema = z.union([
+  z
+    .object({
+      entity: z.literal("conversation"),
+      id: z.string(),
+      reason: z.literal("conflict"),
+      current: ConversationSchema,
+    })
+    .strict(),
+  z
+    .object({
+      entity: z.literal("message"),
+      id: z.string(),
+      reason: z.literal("conflict"),
+      current: MessageSchema,
+    })
+    .strict(),
+  z
+    .object({
+      entity: z.literal("preferences"),
+      id: z.literal("preferences"),
+      reason: z.literal("conflict"),
+      current: UserPreferencesSchema,
+    })
+    .strict(),
+  z
+    .object({
+      entity: z.enum(["conversation", "message", "preferences"]),
+      id: z.string(),
+      reason: SyncNonConflictRejectionReasonSchema,
+      current: z.null(),
+    })
+    .strict(),
 ]);
 export type SyncRejectedItem = z.infer<typeof SyncRejectedItemSchema>;
 
@@ -164,7 +196,7 @@ export const SyncPushResponseSchema = z.object({
 });
 export type SyncPushResponse = z.infer<typeof SyncPushResponseSchema>;
 
-/** POST /api/selections/:id/promote（空请求体；已是 chat 幂等 200；本人已过期 410；不存在/墓碑 404） */
+/** POST /api/selections/:id/promote（空请求体；已是 chat 幂等 200；本人已过期 410；不存在/墓碑/越权 404） */
 export const PromoteSelectionResponseSchema = z.object({
   conversation: ConversationSchema,
   /** 仅供回执参考，客户端同步游标仍由 WS sync:delta 或 pull 推进 */

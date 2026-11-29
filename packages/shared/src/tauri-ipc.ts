@@ -8,8 +8,10 @@ import { PlatformSchema } from "./common.js";
  * 1. 所有带参命令统一仅接收单个 `payload` 参数：frontend 调用 `invoke(cmd, { payload })`，
  *    Rust 侧结构体标记 `#[serde(rename_all = "camelCase")]`。
  * 2. 所有命令失败返回 `NativeErrorSchema`。
- * 3. 冷/热启动意图（Android PROCESS_TEXT / OAuth 深链回调 / 打开指定会话）统一由原生层先入队，
- *    再 emit 提醒事件；前端启动和收到事件时均调用 `take_pending_native_intents` 按 `id` 去重消费。
+ * 3. 冷/热启动意图（`android_process_text` / `oauth_callback` / `open_conversation`）统一由原生层先入队，
+ *    并**仅 emit `native://intent-queued`** 作为唤醒信号；前端启动和收到该信号时统一调用
+ *    `take_pending_native_intents()` 按 `id` 去重消费，杜绝事件与队列双重触发。
+ * 4. 瞬态 UI 事件（`selection-toolbar-show` / `selection-window-hidden` / `mac-permission-changed`）不入队列，直接 `emit_to`。
  */
 
 export const TAURI_WINDOWS = {
@@ -18,12 +20,11 @@ export const TAURI_WINDOWS = {
 } as const;
 
 export const TAURI_EVENTS = {
+  /** 瞬态 UI 事件（仅发往对应窗口，不入队列） */
   MAC_SELECTION_TOOLBAR_SHOW: "native://selection-toolbar-show",
   SELECTION_WINDOW_HIDDEN: "native://selection-window-hidden",
   MAC_PERMISSION_CHANGED: "native://mac-permission-changed",
-  ANDROID_PROCESS_TEXT: "native://android-process-text",
-  OPEN_CONVERSATION: "native://open-conversation",
-  OAUTH_CALLBACK: "native://oauth-callback",
+  /** 唯一队列唤醒信号：前端收到后调用 take_pending_native_intents() 消费全部入队意图 */
   NATIVE_INTENT_QUEUED: "native://intent-queued",
 } as const;
 

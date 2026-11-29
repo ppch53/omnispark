@@ -65,12 +65,29 @@ export const ListProvidersResponseSchema = z.object({
 });
 export type ListProvidersResponse = z.infer<typeof ListProvidersResponseSchema>;
 
-export const TestProviderResponseSchema = z.object({
-  ok: z.boolean(),
-  latencyMs: z.number().int().nonnegative(),
-  errorCode: z.string().nullable().default(null),
-  message: z.string().nullable().default(null),
-});
+/**
+ * POST /api/providers/:id/test（仅渠道拥有者可调用，member 对共享渠道调用一律返回 403）：
+ * errorCode 仅限归一化安全枚举，message 必须经脱敏映射，严禁透传上游原始响应体、私钥前缀或私有 URL。
+ */
+export const TestProviderResponseSchema = z
+  .object({
+    ok: z.boolean(),
+    latencyMs: z.number().int().nonnegative(),
+    errorCode: z
+      .enum([
+        "upstream_auth",
+        "upstream_rate_limited",
+        "upstream_unavailable",
+        "upstream_bad_request",
+        "ssrf_blocked",
+        "timeout",
+        "internal",
+      ])
+      .nullable()
+      .default(null),
+    message: z.string().max(256).nullable().default(null),
+  })
+  .strict();
 export type TestProviderResponse = z.infer<typeof TestProviderResponseSchema>;
 
 /* ======================== 2. LLM Proxy (Normalized SSE) ======================== */
@@ -136,7 +153,7 @@ export type NormalizedSseErrorCode = z.infer<
  * 服务端代理与前端直连适配器共用的统一归一化 SSE 事件流：
  * - 首帧固定为 start
  * - usage 至多出现一次，紧邻 done 之前（部分中转站可能缺失）
- * - 每个流以且仅以一个终止事件结束：done 或 error
+ * - 每个流以且仅以一个终止事件结束：done 或 error（message 必须脱敏，不得泄露上游 Key 或私有 URL）
  */
 export const NormalizedSseEventSchema = z.discriminatedUnion("type", [
   z.object({
@@ -161,7 +178,7 @@ export const NormalizedSseEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("error"),
     code: NormalizedSseErrorCodeSchema,
-    message: z.string().min(1),
+    message: z.string().min(1).max(256),
     retryable: z.boolean(),
   }),
 ]);
@@ -215,24 +232,53 @@ export const ALLOWED_DOCUMENT_MIMES = [
   "text/markdown",
 ] as const;
 
-export const AttachmentPresignRequestSchema = z.object({
-  kind: AttachmentKindSchema,
-  filename: z.string().min(1).max(255),
-  mimeType: z.string().min(1).max(128),
-  sizeBytes: z.number().int().positive().max(15 * 1024 * 1024),
-  /** 可选 SHA-256 hex 校验和，完成校验时核对 */
-  sha256: z
-    .string()
-    .regex(/^[a-fA-F0-9]{64}$/)
-    .optional(),
-});
+const IMAGE_MIME_SET = new Set<string>(ALLOWED_IMAGE_MIMES);
+const DOCUMENT_MIME_SET = new Set<string>(ALLOWED_DOCUMENT_MIMES);
+
+/**
+ * POST /api/attachments/presign（落实 GPT rev 6 Comment 5）：
+ * - 按 kind 严格校验 MIME 白名单，拒绝跨类或未授权类型（如 image/svg+xml、text/html）；
+ * - 服务端仅签发指向临时暂存路径 `users/{userId}/uploads/{attachmentId}` 的短效 PUT URL；
+ * - 真正完成时由 POST /api/attachments/:id/complete 读取暂存字节核验魔数/长度/SHA-256，
+ *   再服务端拷贝至不可变最终对象 `users/{userId}/attachments/{attachmentId}` 并删除暂存对象，
+ *   从根源杜绝预签名 PUT 在过期前重用覆盖已验证对象（TOCTOU）。
+ */
+export const AttachmentPresignRequestSchema = z
+  .object({
+    kind: AttachmentKindSchema,
+    filename: z.string().min(1).max(255),
+    mimeType: z.string().min(1).max(128),
+    sizeBytes: z.number().int().positive().max(15 * 1024 * 1024),
+    /** 可选 SHA-256 hex 校验和，完成校验时强制核对 */
+    sha256: z
+      .string()
+      .regex(/^[a-fA-F0-9]{64}$/)
+      .optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.kind === "image" && !IMAGE_MIME_SET.has(data.mimeType)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["mimeType"],
+        message: `Unsupported image MIME type: ${data.mimeType}`,
+      });
+    }
+    if (data.kind === "document" && !DOCUMENT_MIME_SET.has(data.mimeType)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["mimeType"],
+        message: `Unsupported document MIME type: ${data.mimeType}`,
+      });
+    }
+  });
 export type AttachmentPresignRequest = z.infer<
   typeof AttachmentPresignRequestSchema
 >;
 
 export const AttachmentPresignResponseSchema = z.object({
   attachmentId: z.string().min(1),
-  r2Key: z.string().min(1),
+  /** 指向暂存上传对象的 key（users/{userId}/uploads/{attachmentId}）；complete 后迁移至不可变 attachments/ 路径 */
+  stagingKey: z.string().min(1),
   uploadUrl: SafeHttpUrlSchema,
   requiredHeaders: z.record(z.string(), z.string()).default({}),
   expiresAt: z.number().int().nonnegative(),
@@ -241,7 +287,7 @@ export type AttachmentPresignResponse = z.infer<
   typeof AttachmentPresignResponseSchema
 >;
 
-/** POST /api/attachments/:id/complete：服务端 HEAD + 魔数校验 + 可选文档全文提取后转为 ready */
+/** POST /api/attachments/:id/complete：原子锁定 pending -> verifying -> ready，读取实际内容核验魔数并冻结为不可变对象 */
 export const AttachmentCompleteRequestSchema = z.object({
   sha256: z
     .string()

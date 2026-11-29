@@ -63,14 +63,30 @@ export const SafeLinkHrefSchema = z
     { message: "Link href must use https, http, or mailto protocol" },
   );
 
-/** 统一 REST 非 2xx 错误响应体 */
-export const ApiErrorSchema = z.object({
-  error: z.object({
-    code: z.string().min(1),
-    message: z.string().min(1),
-    retryable: z.boolean().optional(),
-    retryAfterSec: z.number().int().nonnegative().optional(),
-    details: z.unknown().optional(),
-  }),
-});
+/**
+ * 统一 REST 非 2xx 错误响应体（落实 GPT §7.3 脱敏边界）：
+ * - message 与 details 严禁透传上游原始响应体、私钥/令牌片段或成员不可见的私有 URL；
+ * - details 仅允许结构化的脱敏诊断标量/字段（如校验失败字段路径、剩余配额等）。
+ */
+const SafeErrorDetailValueSchema = z.union([
+  z.string().max(256),
+  z.number(),
+  z.boolean(),
+  z.null(),
+  z.array(z.string().max(128)).max(20),
+]);
+
+export const ApiErrorSchema = z
+  .object({
+    error: z
+      .object({
+        code: z.string().min(1).max(64),
+        message: z.string().min(1).max(256),
+        retryable: z.boolean().optional(),
+        retryAfterSec: z.number().int().nonnegative().optional(),
+        details: z.record(z.string().max(64), SafeErrorDetailValueSchema).optional(),
+      })
+      .strict(),
+  })
+  .strict();
 export type ApiError = z.infer<typeof ApiErrorSchema>;
