@@ -17,14 +17,18 @@ import { RichDocJsonSchema } from "./rich-text.js";
 /* ======================== Sync Pull ======================== */
 
 export const SyncPullQuerySchema = z.object({
+  /** 客户端当前持有的服务端同步世代标识（首次全量拉取可省略；不匹配服务端当前 syncEpoch 时强制 resetRequired） */
+  syncEpoch: z.string().min(1).max(64).optional(),
   cursor: z.coerce.number().int().nonnegative().default(0),
   limit: z.coerce.number().int().min(1).max(500).default(200),
 });
 export type SyncPullQuery = z.infer<typeof SyncPullQuerySchema>;
 
 export const SyncPullResponseSchema = z.object({
+  /** 服务端同步世代 ID：DB 初始化或从 R2 快照恢复上线前强制轮换，用于识别回滚与全量重同步 */
+  syncEpoch: z.string().min(1).max(64),
   nextCursor: z.number().int().nonnegative(),
-  /** 若客户端游标小于 minValidCursor（早于 30 天墓碑 GC 窗口），resetRequired 为 true，客户端须清空本地缓存全量重拉 */
+  /** 若客户端 syncEpoch 不匹配、游标小于 minValidCursor 或大于服务端最新游标，resetRequired 为 true，客户端须清空本地缓存全量重拉 */
   minValidCursor: z.number().int().nonnegative(),
   resetRequired: z.boolean().default(false),
   /** 服务端权威当前时间戳（用于校正客户端 7 天倒计时显示与 updatedAt 钳制） */
@@ -110,7 +114,9 @@ export const UserPreferencesPatchSchema = z
 export type UserPreferencesPatch = z.infer<typeof UserPreferencesPatchSchema>;
 
 export const SyncPushRequestSchema = z.object({
-  /** 作用域 (userId, 'sync:push', idempotencyKey)，服务端保存 24h 请求体哈希；同键异体返回 409 */
+  /** 必填：客户端当前持有的服务端 syncEpoch；不匹配当前服务端世代时整批返回 409 sync_epoch_mismatch 防止旧批次复活记录 */
+  syncEpoch: z.string().min(1).max(64),
+  /** 作用域 (userId, 'sync:push', idempotencyKey)，服务端保存 24h 请求体哈希；重放时仍服从即时到期规则，严禁回显已过期 current */
   idempotencyKey: z.string().min(8).max(128),
   conversations: z
     .array(ConversationPatchSchema)
@@ -144,10 +150,10 @@ export const SyncRejectionReasonSchema = z.enum([
 export type SyncRejectionReason = z.infer<typeof SyncRejectionReasonSchema>;
 
 /**
- * 严格的拒绝项结构（落实 GPT rev 6 Comment 6）：
+ * 严格的拒绝项结构（落实 GPT rev 6 Comment 6 & rev 8 Edit 3）：
  * - 越权（forbidden）、不存在（not_found）、非法（invalid）与已过期（expired）严禁携带 current（强制为 null），
  *   彻底杜绝跨账号 probing 泄露他人数据或回显已过期不可读内容；
- * - 仅同属主有效记录的 conflict 冲突才允许返回服务端权威 current 副本供客户端对账。
+ * - 仅同属主有效记录的 conflict 冲突才允许返回服务端权威 current 副本供客户端对账（且 24h 幂等重放时若记录已到期/已删须降级为 expired/not_found 且 current: null）。
  */
 export const SyncRejectedItemSchema = z.union([
   z
@@ -186,6 +192,7 @@ export const SyncRejectedItemSchema = z.union([
 export type SyncRejectedItem = z.infer<typeof SyncRejectedItemSchema>;
 
 export const SyncPushResponseSchema = z.object({
+  syncEpoch: z.string().min(1).max(64),
   /** 仅供参考的当前服务端游标回执，客户端不得直接将其作为本地 lastCursor（游标只通过 pull 或 sync:delta 推进） */
   latestCursor: z.number().int().nonnegative(),
   serverTime: z.number().int().nonnegative(),

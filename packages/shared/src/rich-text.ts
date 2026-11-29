@@ -326,27 +326,23 @@ const StrictRichDocObjectSchema = z
   })
   .strict();
 
-/**
- * 入口先执行非递归有界预检（preflightRawRichDoc），失败直接拒收，
- * 绝不把未受限输入送入递归 Zod 解析器。
- */
-export const RichDocJsonSchema: z.ZodType<
-  z.infer<typeof StrictRichDocObjectSchema>
-> = z.unknown().superRefine((raw, ctx) => {
+const PreflightedRawRichDocSchema = z.unknown().superRefine((raw, ctx) => {
   const pre = preflightRawRichDoc(raw);
   if (!pre.ok) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       message: pre.reason,
     });
-    return;
   }
-  const parsed = StrictRichDocObjectSchema.safeParse(raw);
-  if (!parsed.success) {
-    for (const issue of parsed.error.issues) {
-      ctx.addIssue(issue);
-    }
-  }
-}) as z.ZodType<z.infer<typeof StrictRichDocObjectSchema>>;
+});
 
-export type RichDocJson = z.infer<typeof StrictRichDocObjectSchema>;
+/**
+ * 入口先执行非递归有界预检（preflightRawRichDoc），失败直接阻断；
+ * 预检通过后通过 .pipe() 衔接 StrictRichDocObjectSchema，返回经默认填充与白名单规范化后的产物
+ * （例如 { type: 'doc' } 会规范化输出 { type: 'doc', content: [] }）。
+ */
+export const RichDocJsonSchema = PreflightedRawRichDocSchema.pipe(
+  StrictRichDocObjectSchema,
+);
+
+export type RichDocJson = z.infer<typeof RichDocJsonSchema>;

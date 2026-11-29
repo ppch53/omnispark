@@ -18,6 +18,14 @@ export const SYNC_PUSH_LIMITS = {
   WS_DELTA_MAX_BYTES: 256 * 1024,
 } as const;
 
+/** 上游 SSE 出站数据量与时长预算（超限立即中止上游并下发 stream_budget_exceeded） */
+export const SSE_STREAM_LIMITS = {
+  MAX_EVENT_BYTES: 256 * 1024,
+  MAX_TOTAL_BYTES: 16 * 1024 * 1024,
+  IDLE_TIMEOUT_MS: 120_000,
+  MAX_DURATION_MS: 600_000,
+} as const;
+
 export const PlatformSchema = z.enum(["macos", "android", "ios", "web"]);
 export type Platform = z.infer<typeof PlatformSchema>;
 

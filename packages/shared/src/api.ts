@@ -141,6 +141,7 @@ export const NormalizedSseErrorCodeSchema = z.enum([
   "content_filtered",
   "model_not_allowed",
   "quota_exceeded",
+  "stream_budget_exceeded",
   "timeout",
   "aborted",
   "internal",

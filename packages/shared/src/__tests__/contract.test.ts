@@ -20,6 +20,7 @@ import {
   ProviderViewSchema,
   RichDocJsonSchema,
   SELECTION_TTL_MS,
+  SSE_STREAM_LIMITS,
   SyncPullResponseSchema,
   SyncPushRequestSchema,
   SyncRejectedItemSchema,
@@ -144,6 +145,10 @@ describe("@omnispark/shared M0 v3 hardened contracts", () => {
       ],
     });
     expect(validDoc.type).toBe("doc");
+
+    // Minimal valid doc MUST return normalized content: [] (not raw input missing content)
+    const minimalDoc = RichDocJsonSchema.parse({ type: "doc" });
+    expect(minimalDoc).toEqual({ type: "doc", content: [] });
 
     // Build a deeply nested tree (> 12 depth, even 1000 levels deep) — must fail iteratively without stack overflow
     let deep: Record<string, unknown> = { type: "paragraph", content: [] };
@@ -273,11 +278,20 @@ describe("@omnispark/shared M0 v3 hardened contracts", () => {
 
     expect(
       SyncPushRequestSchema.parse({
+        syncEpoch: "epoch_2026_v1",
         idempotencyKey: "idem_12345678",
         conversations: [convPatch],
         messages: [msgPatch],
       }).conversations,
     ).toHaveLength(1);
+
+    // Push without syncEpoch must fail (prevents stale pre-reset batches)
+    expect(() =>
+      SyncPushRequestSchema.parse({
+        idempotencyKey: "idem_12345678",
+        conversations: [convPatch],
+      }),
+    ).toThrow();
 
     // Non-conflict rejections MUST have current: null (no cross-tenant leakage!)
     expect(
@@ -359,6 +373,7 @@ describe("@omnispark/shared M0 v3 hardened contracts", () => {
     expect(msg.version).toBe(43);
 
     const pull = SyncPullResponseSchema.parse({
+      syncEpoch: "epoch_2026_v1",
       nextCursor: 43,
       minValidCursor: 10,
       resetRequired: false,
@@ -368,6 +383,7 @@ describe("@omnispark/shared M0 v3 hardened contracts", () => {
       messages: [msg],
       preferences: null,
     });
+    expect(pull.syncEpoch).toBe("epoch_2026_v1");
     expect(pull.minValidCursor).toBe(10);
     expect(DEFAULT_SELECTION_PRESETS).toHaveLength(4);
   });
@@ -445,6 +461,17 @@ describe("@omnispark/shared M0 v3 hardened contracts", () => {
     ).toBe("auth");
     expect(
       WsServerFrameSchema.parse({
+        type: "auth:ok",
+        userId: "u1",
+        deviceId: "dev_1",
+        syncEpoch: "epoch_2026_v1",
+        latestCursor: 43,
+        minValidCursor: 10,
+        serverTime: 1_795_954_000_000,
+      }).type,
+    ).toBe("auth:ok");
+    expect(
+      WsServerFrameSchema.parse({
         type: "sync:delta",
         fromCursor: 10,
         cursor: 12,
@@ -453,6 +480,8 @@ describe("@omnispark/shared M0 v3 hardened contracts", () => {
         preferences: null,
       }).type,
     ).toBe("sync:delta");
+    expect(SSE_STREAM_LIMITS.MAX_EVENT_BYTES).toBe(256 * 1024);
+    expect(SSE_STREAM_LIMITS.MAX_TOTAL_BYTES).toBe(16 * 1024 * 1024);
     expect(
       NormalizedSseEventSchema.parse({
         type: "start",
@@ -460,6 +489,14 @@ describe("@omnispark/shared M0 v3 hardened contracts", () => {
         modelId: "claude-sonnet-4-5",
       }).type,
     ).toBe("start");
+    expect(
+      NormalizedSseEventSchema.parse({
+        type: "error",
+        code: "stream_budget_exceeded",
+        message: "Upstream stream size limit exceeded",
+        retryable: false,
+      }).type,
+    ).toBe("error");
     expect(
       NormalizedSseEventSchema.parse({
         type: "done",

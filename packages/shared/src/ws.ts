@@ -74,6 +74,7 @@ export const WsServerFrameSchema = z.discriminatedUnion("type", [
     type: z.literal("auth:ok"),
     userId: z.string().min(1),
     deviceId: z.string().min(1),
+    syncEpoch: z.string().min(1).max(64),
     latestCursor: z.number().int().nonnegative(),
     minValidCursor: z.number().int().nonnegative(),
     serverTime: z.number().int().nonnegative(),

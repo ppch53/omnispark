@@ -86,18 +86,25 @@
      - IPv4：`0.0.0.0/8`、`10.0.0.0/8`、`100.64.0.0/10`、`127.0.0.0/8`、`169.254.0.0/16`、`172.16.0.0/12`、`192.0.0.0/24`、`192.168.0.0/16`、`198.18.0.0/15`、`224.0.0.0/4`、`240.0.0.0/4`、`255.255.255.255/32`；
      - IPv6：`::/128`、`::1/128`、`fc00::/7`、`fe80::/10`、`ff00::/8`、IPv4 映射 `::ffff:0:0/96`、NAT64 `64:ff9b::/96` 及 Docker 内网段。
   3. **重定向策略**：默认 `redirect: 'manual'` 禁止自动重定向；搜索抓页确需跟随时最多 3 跳，每跳重走完整 SSRF 校验并剥离敏感请求头。
-  4. **通用出站资源预算**：所有外部出站均强制限制连接超时（5s）、全局与单用户并发上限（如单用户并发外部请求 <= 6、全局 <= 64）与响应体上限（渠道测试/模型列表 <= 1 MiB、搜索单页抓取 <= 2 MiB 且 5s 超时、SSE 空闲超时 120s / 总时长 10 分钟）。
+  4. **通用出站资源预算（含 SSE 数据量上限与超限中止）**：所有外部出站均强制限制连接超时（5s）、全局与单用户并发上限（单用户并发外部请求 <= 6、全局 <= 64）与数据量上限：
+     - 渠道测试/模型列表：响应体 <= 1 MiB；
+     - 搜索单页抓取：响应体 <= 2 MiB 且单页 5s / 整次 8s 超时；
+     - 上游 SSE 流（`SSE_STREAM_LIMITS`）：空闲超时 120s、总时长上限 10 分钟、**单事件/单行上限 256 KiB、累计接收字节上限 16 MiB**；任一字节预算超限时，服务端立即通过 `AbortController` 断掉上游连接，向下游发出唯一终止帧 `{ type: 'error', code: 'stream_budget_exceeded', message: 'Upstream stream size limit exceeded', retryable: false }` 并关闭流（M2 须用受控上游验证超限即中止）。
   5. **部署层出站隔离**：`deploy/docker-compose.yml` 将 `searxng` 置于无外网暴露的专用 `internal` 网络；后端容器通过防火墙/出站策略阻断宿主机元数据（`169.254.169.254`）与宿主私网，仅允许访问明确配置的固定内部 `SEARXNG_INTERNAL_URL`（使用独立内部 HTTP 客户端，**绝不向通用外部出站校验器开放任何内网例外**）。
   6. **代理传图禁用外部 URL**：`ProxyChatMessage` 仅接受同属主 `ready` 状态 `attachmentIds`。
 
 ---
 
-## 4. 同步状态机、7 天划词墓碑与 WebSocket 协议 (`sync.ts`, `ws.ts`)
+## 4. 同步状态机、世代重置 (`syncEpoch`)、7 天墓碑与 WS 协议 (`sync.ts`, `ws.ts`)
 
-### 4.1 单调 `version`、不可变字段与零泄露拒绝语义
+### 4.1 同步世代 (`syncEpoch`)、单调 `version` 与零泄露拒绝语义
+- 数据库元数据表维护全局世代标识 **`syncEpoch`**（UUID），在首次建库与**每次从 R2 快照恢复上线前强制轮换为全新值**，彻底解决快照回滚导致 `localCursor > latestCursor` 无法被游标比较察觉的问题。
 - 每个用户维护独立单调序列 `user_sync_seq`，在 SQLite `BEGIN IMMEDIATE` 事务中每写入一行分配唯一 `version`。
-- **Pull (`GET /api/sync/pull?cursor=&limit=`)**：按 `version > cursor ORDER BY version LIMIT limit` 且单页软上限 ~1 MiB 返回；含 `nextCursor`、`minValidCursor`、`resetRequired`、`serverTime`、`hasMore`。同一分页内消息可能先于所属会话到达，客户端须暂存孤儿消息不得丢弃。
+- **Pull (`GET /api/sync/pull?syncEpoch=&cursor=&limit=`)**：
+  - 若客户端传入的 `syncEpoch !== server.syncEpoch`，或 `cursor < minValidCursor`，或 `cursor > serverLatestCursor`，服务端立即返回 `resetRequired: true`（携带新 `syncEpoch`、空变更页），指示客户端执行全量重置；
+  - 正常增量按 `version > cursor ORDER BY version LIMIT limit` 且单页软上限 ~1 MiB 返回；同一分页内消息可能先于所属会话到达，客户端须暂存孤儿消息不得丢弃。
 - **Push (`POST /api/sync/push`)**：
+  - **世代门禁（拒绝旧世代离线批次）**：请求体必填 `syncEpoch`；若 `req.syncEpoch !== server.syncEpoch`，服务端拒绝整批推送并返回 **`409 sync_epoch_mismatch`**（`details: { expectedSyncEpoch }`），零写入、零推进游标，防止快照恢复或重置前的离线旧批次把已删/已过期记录重新复活。
   - 仅接受严格白名单 Patch（`ConversationPatchSchema`、`MessagePatchSchema`、`UserPreferencesPatchSchema`），拒绝客户端传入 `expiresAt`、`promotedAt`、`purgedAt`、`version` 或原始 `r2Key`。
   - **不可变与服务端掌控规则**：
     - `Message.conversationId` 创建后**严禁修改**（尝试将已有消息移动到其他会话一律以 `reason: 'invalid'` 拒绝）；
@@ -107,18 +114,22 @@
   - **拒绝项零泄露（`SyncRejectedItemSchema`）**：
     - `reason` 为 `'forbidden'`、`'not_found'`、`'invalid'` 或 `'expired'` 时，**强制 `current: null`**（绝不在越权拒绝中泄露他人数据，也不回显已过期内容）；
     - 仅同属主有效记录发生 `baseVersion` 版本冲突（`reason: 'conflict'`）时返回服务端权威 `current` 副本（Message 正文以服务端为准；Conversation `title`/`pinned` 取钳制时间戳 `min(client.updatedAt, serverNow + 60s)` 较新值；删除优先于修改）。`UserPreferences` M1 为整文档 LWW。
-  - **幂等与游标**：`(userId, 'sync:push', idempotencyKey)` 保存请求体 SHA-256 哈希与响应 24h（同键同体原样返回且不推进游标不发广播；同键异体返 `409 idempotency_key_reused`）。`SyncPushResponse.latestCursor` 仅供回执参考，客户端游标只能由 pull 或 `sync:delta` 推进；服务端提交后向该用户**所有** WS 连接（含发起者）广播 `sync:delta`。
+  - **24h 幂等重放服从即时到期规则**：`(userId, 'sync:push', idempotencyKey)` 保存请求体 SHA-256 哈希与精简结果引用（**不缓存原始 `current` 内容快照**）24 小时；同键异体返 `409 idempotency_key_reused`；同键同体重放时不推进游标、不发新广播，且对原 `conflict` 引用**在重放当下实时复核当前库状态与 `expiresAt`**：若目标记录现已到期或进入墓碑，强制降级返回 `{ reason: 'expired' | 'not_found', current: null }`，绝不借 24h 幂等缓存回显已到期内容。
+  - **游标推进**：`SyncPushResponse.latestCursor` 仅供回执参考，客户端游标只能由 pull 或 `sync:delta` 推进；服务端提交后向该用户**所有** WS 连接（含发起者）广播 `sync:delta`。
 
-### 4.2 7 天划词墓碑清理、30 天 GC、快照恢复与原子续聊
+### 4.2 7 天划词墓碑清理、30 天 GC、快照恢复重置与原子续聊
 - **定时清理（每小时 + 任何 R2 快照恢复对外提供服务前必跑）**：在单一 SQLite 事务内删除所有 `type='selection' AND expires_at <= serverNow` 的消息、将孤儿 R2 对象入队 `r2_delete_outbox`，并将过期会话转为带游标墓碑（`title = ""`、`deletedAt = serverNow`、`purgedAt = serverNow`、递增 `version`）。
-- **墓碑保留与全量重同步**：所有墓碑保留 30 天（`TOMBSTONE_RETENTION_MS`）后由 GC 物理清除并推进 `minValidCursor`；若已恢复的快照早于客户端游标，服务端在恢复启动流程中同样推进或标记重置水位。客户端若 `localCursor < minValidCursor`（或在 pull 收到 `resetRequired: true` / HTTP `410 cursor_expired`），必须清空本地缓存并从 `cursor=0` 全量重拉，且**旧离线队列在全量重拉并核对服务端状态前不得盲目重放复活已删/已过期记录**。
+- **快照恢复与 30 天墓碑 GC 后的重置语义**：
+  1. 从 R2 快照恢复时，服务端在开放 HTTP/WS 流量前必须依次执行：① 运行到期清理任务；② **轮换新 `syncEpoch`**；③ 清理 24h 幂等缓存表（防旧世代缓存误放行）。
+  2. 所有墓碑保留 30 天（`TOMBSTONE_RETENTION_MS`）后由 GC 物理清除并推进 `minValidCursor`。
+  3. 客户端一旦触发重置条件（`localEpoch !== syncEpoch`、`localCursor < minValidCursor`、`localCursor > latestCursor` 或 pull 返回 `resetRequired: true`），必须：① 清空本地同步缓存并**清空/隔离所有旧世代未提交离线队列**（绝不自动重放旧批次复活记录）；② 保存新 `syncEpoch` 并从 `cursor = 0` 全量拉取服务端权威状态。
 - **原子续聊 (`POST /api/selections/:id/promote`)**：在单一事务中校验归属、非墓碑且 `expires_at > serverNow` 后原子转正（`type='chat', expires_at=NULL, promoted_at=serverNow, version=+1`）。已是 `chat` 幂等返回 `200`；本人划词已过期返回 `410 selection_expired`；不存在/他人/墓碑返回 `404`。
 
 ### 4.3 WebSocket 协议 (`/ws`)
 - 首帧 5 秒内完成 `{ type: 'auth', token | ticket }` 鉴权（禁止 URL Query 传令牌）；心跳每 25 秒 `ping`、60 秒空闲断开；关闭码 `4001`/`4003`/`4009`。
-- **`auth:ok` 建连后同步规则**：收到 `auth:ok` 后，客户端立即比对本地 `localCursor`：
-  1. 若 `localCursor < minValidCursor` → 清空本地缓存并执行 `cursor=0` 全量重拉；
-  2. 否则若 `localCursor < latestCursor` → 立即调用 `GET /api/sync/pull?cursor=localCursor` 补齐离线增量。
+- **`auth:ok` 建连后同步规则**：收到 `auth:ok ({ syncEpoch, latestCursor, minValidCursor, serverTime })` 后，客户端立即核对本地 `(localEpoch, localCursor)`：
+  1. 若 `localEpoch !== syncEpoch` **或** `localCursor < minValidCursor` **或** `localCursor > latestCursor` → 触发 §4.2 全量重置流程（清缓存 + 丢弃/隔离旧世代待发批次 + 更新 `syncEpoch` + 从 `cursor = 0` 全量 pull）；
+  2. 否则若 `localCursor < latestCursor` → 立即调用 `GET /api/sync/pull?syncEpoch=<syncEpoch>&cursor=<localCursor>` 补齐离线增量。
 - `sync:delta` 携带 `fromCursor`；若 `fromCursor !== localCursor` 则丢弃并立即 pull；超 256 KiB 改发 `sync:hint`。
 - iOS SideStore 无后台常驻，切回前台必须重连 WS 并按上述 `auth:ok` 规则补齐。
 
@@ -128,7 +139,7 @@
 
 ### 5.1 四大上游适配器（M1 下沉至 `packages/shared/src/llm/`）
 - Claude 在 M1 于 `packages/shared/src/llm/` 实现纯 TypeScript、零 Node 依赖的 `buildUpstreamRequest(kind, req)` 与 `parseUpstreamStream(kind)`，覆盖 `openai_compatible`、`gemini`、`anthropic`、`openrouter`，由后端代理与前端直连共同复用（路径、头、消息规整、思考/引用/usage/finishReason 映射均按统一契约执行；Gemini Key 放 `x-goog-api-key` 请求头禁止拼 `?key=`）。
-- 归一化 SSE：`data: <json>\n\n`，首帧 `start`，每 15s `: ping\n\n`，响应头禁用缓存与压缩；每个流以且仅以一个 `done` 或 `error` 终止；建流前失败返非 2xx `ApiError` JSON。前端须支持正文结束后抵达的 `citation`（如 Gemini `groundingMetadata`，`domain` 取 `web.title`）。
+- 归一化 SSE：`data: <json>\n\n`，首帧 `start`，每 15s `: ping\n\n`，响应头禁用缓存与压缩；执行 `SSE_STREAM_LIMITS`（单事件 <= 256 KiB、累计 <= 16 MiB、空闲 120s、总时长 10 分钟），超限立即中止上游并下发 `stream_budget_exceeded` 终止事件；每个流以且仅以一个 `done` 或 `error` 终止；建流前失败返非 2xx `ApiError` JSON。前端须支持正文结束后抵达的 `citation`（如 Gemini `groundingMetadata`，`domain` 取 `web.title`）。
 
 ### 5.2 单步免 Key 联网搜索 (`POST /api/search`)
 - Compose 内网 SearXNG（`search.formats: [html, json]`、`public_instance: false`、关闭面向后端 limiter、引擎 `bing, duckduckgo, brave, startpage, wikipedia` 及中文 `baidu, sogou`），故障或 0 结果可自动降级至已配置的 Tavily / Bocha。
@@ -139,7 +150,7 @@
 ## 6. 富文本 XSS 防护、R2 不可变附件状态机与备份 (`rich-text.ts`, `api.ts`)
 
 ### 6.1 富文本预检与渲染安全
-- **输入 `richDocJson`**：`RichDocJsonSchema` 先通过非递归迭代函数 `preflightRawRichDoc` 对原始输入做有界预检（禁止原型污染键、深度 <= 12、节点 <= 2000、体积 <= 256 KiB），拦截超限载荷后**再**进入递归白名单校验（写入、同步恢复、渲染入口三处均须校验）。
+- **输入 `richDocJson`**：`RichDocJsonSchema` 通过 `.pipe()` 先执行非递归迭代预检 `preflightRawRichDoc`（禁止原型污染键、深度 <= 12、节点 <= 2000、体积 <= 256 KiB），拦截超限载荷后再进入 `StrictRichDocObjectSchema` 递归白名单解析并**返回规范化后的输出对象**（例如 `{ type: 'doc' }` 规范化返回 `{ type: 'doc', content: [] }`）。写入、同步恢复与渲染入口均须校验并使用规范化返回值。
 - **输出渲染**：Markdown 禁 raw HTML 与 `dangerouslySetInnerHTML`，外链限 `https:/http:/mailto:` + `rel="noopener noreferrer"`，禁加载未授权远程图片；KaTeX 强制 `trust: false`、`maxExpand: 500`、`throwOnError: false`。Web 与 Tauri WebView 均启用严格 CSP；Tauri 分窗口最小 capability。
 
 ### 6.2 R2 不可变对象生命周期（杜绝预签名 PUT 重用覆盖 TOCTOU）
