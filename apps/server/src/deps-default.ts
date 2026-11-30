@@ -41,7 +41,7 @@ export function createDefaultDeps(config: AppConfig, db: Db, clock: Clock): AppD
         MAX_DURATION_MS: SSE_STREAM_LIMITS.MAX_DURATION_MS,
       },
       ssePingMs: 15_000,
-      search: { pageTimeoutMs: 5_000, phaseBudgetMs: 8_000 },
+      search: { requestBudgetMs: 8_000, engineTimeoutMs: 5_000, pageTimeoutMs: 5_000 },
     },
     extractor: createWorkerExtractor(),
   };

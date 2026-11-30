@@ -38,6 +38,12 @@ export interface OutboundClient {
   ): Promise<Uint8Array>;
 }
 
+export interface SearchLimits {
+  requestBudgetMs: number;
+  engineTimeoutMs: number;
+  pageTimeoutMs: number;
+}
+
 export interface DocumentExtractor {
   extract(input: { mime: string; bytes: Uint8Array }): Promise<string>;
 }
@@ -63,7 +69,7 @@ export interface AppDeps {
     ssePingMs: number;
     wsAuthTimeoutMs?: number;
     wsIdleTimeoutMs?: number;
-    search?: { pageTimeoutMs: number; phaseBudgetMs: number };
+    search?: Partial<SearchLimits>;
   };
   extractor: DocumentExtractor;
 }

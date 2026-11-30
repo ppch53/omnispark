@@ -3,10 +3,13 @@
 # Egress isolation note: docker networks cannot fully block a container from
 # reaching cloud metadata endpoints or RFC1918 hosts on the host network.
 # Apply the host-level iptables rules in egress-firewall.example.sh (matches
-# the os-edge0 bridge interface; drops forwarded traffic to 169.254.169.254,
-# RFC1918/CGNAT/reserved ranges and blocks container→host traffic), then run
-# verify-egress.sh to prove the blocks. The SSRF-safe outbound client in the
-# server is the primary defense; those rules are defense-in-depth.
+# the three deterministic bridge interfaces — os-edge0 rules cover server
+# egress, os-sx0 rules cover searxng egress, os-int0 rules cut the internal
+# bridge off from anything off-bridge — dropping forwarded traffic to
+# 169.254.169.254, RFC1918/CGNAT/reserved ranges and blocking container→host
+# traffic), then run verify-egress.sh to prove the blocks. The SSRF-safe
+# outbound client in the server is the primary defense; those rules are
+# defense-in-depth.
 
 services:
   server:
@@ -46,12 +49,26 @@ services:
   searxng:
     # pinned to a dated tag published 2026-11-21 (>7 days before pinning)
     image: searxng/searxng:2026.11.21-c6ee3e9fd
+    # run as the image's own searxng user — otherwise the entrypoint runs
+    # granian + workers as root (and skips its chown/update-ca-certificates
+    # steps when uid != 0, so no extra capabilities are needed)
+    user: "977:977"
+    read_only: true
+    # the image declares VOLUMEs for /etc/searxng and /var/cache/searxng —
+    # explicit tmpfs prevents writable anonymous volumes; settings.yml is
+    # still bind-mounted read-only on top
+    tmpfs:
+      - /etc/searxng:uid=977,gid=977,mode=0755,size=1m
+      - /var/cache/searxng:uid=977,gid=977,mode=0700,size=64m
+      - /tmp:mode=1777,size=64m
     # NO ports: reachable only from the server over the internal network
     volumes:
       - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
     environment:
       SEARXNG_SECRET: ${SEARXNG_SECRET}
       SEARXNG_BASE_URL: http://searxng:8080/
+      # the wikipedia engine refuses to register without general.contact_url
+      SEARXNG_CONTACT_URL: ${SEARXNG_CONTACT_URL:-${PUBLIC_ORIGIN}}
     networks:
       - internal
       - searxng-egress
@@ -62,18 +79,20 @@ services:
       retries: 3
     cap_drop:
       - ALL
-    cap_add:
-      - CHOWN
-      - SETGID
-      - SETUID
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
 
 networks:
-  # server <-> searxng only; no internet access at all
+  # server <-> searxng only; no internet access at all.
+  # deterministic name/bridge iface so egress-firewall.example.sh can match -i os-int0
   internal:
+    name: omnispark_internal
     internal: true
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: os-int0
+    enable_ipv6: false
   # server egress (upstream LLM APIs) + host port publishing.
   # deterministic name/bridge iface so egress-firewall.example.sh can match -i os-edge0
   edge:
@@ -82,9 +101,14 @@ networks:
     driver_opts:
       com.docker.network.bridge.name: os-edge0
     enable_ipv6: false
-  # searxng egress to upstream search engines only
+  # searxng egress to upstream search engines only.
+  # deterministic name/bridge iface so egress-firewall.example.sh can match -i os-sx0
   searxng-egress:
+    name: omnispark_searxng_egress
     driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: os-sx0
+    enable_ipv6: false
 
 volumes:
   omnispark-data:
