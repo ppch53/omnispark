@@ -53,14 +53,19 @@ describe("PR7 P1-3 refresh/storage failure recovery", () => {
     expect(f.invoke.mock.calls.some(([cmd]) => cmd.includes("remove") || cmd.includes("clear"))).toBe(false);
   });
 
-  it.each([[401, "unauthorized"], [401, "refresh_token_reused"], [403, "account_disabled"]] as const)("clears only session tokens for explicit refresh %s %s", async (status, code) => {
+  it.each([[401, "unauthorized"], [401, "refresh_token_reused"], [403, "account_disabled"]] as const)("applies the correct local cleanup for explicit refresh %s %s", async (status, code) => {
     const f = await setup();
     vi.stubGlobal("fetch", vi.fn(async (url: unknown) => String(url).endsWith("/api/auth/refresh")
       ? Response.json({ error: { code, message: "Login required", retryable: false } }, { status }) : unauthorized()));
     await expect(f.adapter.listProviders()).rejects.toMatchObject({ status, code });
     expect(f.entries["session:native_tokens"]).toBeUndefined();
-    expect(f.entries["direct_key:native-user:provider"]).toBe(directKey);
-    expect(sessionStorageVault.getSyncSnapshot(nativeUser.id)).toEqual({ pendingBatches: ["offline-edit"] });
+    if (code === "refresh_token_reused") {
+      expect(f.entries["direct_key:native-user:provider"]).toBeUndefined();
+      expect(sessionStorageVault.getSyncSnapshot(nativeUser.id)).toBeNull();
+    } else {
+      expect(f.entries["direct_key:native-user:provider"]).toBe(directKey);
+      expect(sessionStorageVault.getSyncSnapshot(nativeUser.id)).toEqual({ pendingBatches: ["offline-edit"] });
+    }
   });
 
   it("R3: isolates an unobserved earlier direct-key write failure from a successful rotation", async () => {

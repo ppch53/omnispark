@@ -76,8 +76,11 @@ export interface AppStoreState {
   launchMode: LaunchContext["mode"];
   macPermissions: MacPermissions;
   activeAndroidProcessText: AndroidProcessTextEvent | null;
+  activeAndroidProcessTextId: string | null;
+  autoStartedAndroidProcessTextId: string | null;
 
   providers: ProviderView[];
+  providersReady: boolean;
   selectedProviderId: string | null;
   selectedModelId: string | null;
   reasoningEffort: ReasoningEffort;
@@ -145,8 +148,10 @@ export interface AppStoreState {
     existingConversationId?: string | null;
     onChunk?: () => void;
     isCurrent?: () => boolean;
+    preparedSession?: { userId: string; deviceId: string };
   }): Promise<{ conversationId: string; replyMarkdown: string } | null>;
   refreshSelectionSession(): Promise<void>;
+  claimAndroidProcessTextAutoRun(intentId: string): boolean;
 
   promoteSelectionConversation(
     conversationId: string,
@@ -200,7 +205,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     activeSyncEngine?.dispose();
     activeSyncEngine = null;
     set({
-      user: null, deviceId: null, providers: [], selectedProviderId: null,
+      user: null, deviceId: null, providers: [], providersReady: false, selectedProviderId: null,
+      activeAndroidProcessText: null, activeAndroidProcessTextId: null, autoStartedAndroidProcessTextId: null,
       selectedModelId: null, activeConversationId: null, composerQuote: null,
       composerAttachments: [], streamingAbort: null, streamingConversationId: null,
       wsStatus: "disconnected", sync: createInitialSyncSnapshot(),
@@ -219,8 +225,11 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   launchMode: "main",
   macPermissions: { accessibility: "granted" },
   activeAndroidProcessText: null,
+  activeAndroidProcessTextId: null,
+  autoStartedAndroidProcessTextId: null,
 
   providers: [],
+  providersReady: false,
   selectedProviderId: null,
   selectedModelId: null,
   reasoningEffort: "medium",
@@ -255,6 +264,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     }
 
     const bootGen = ++sessionGeneration;
+    set({ providersReady: false, activeAndroidProcessText: null, activeAndroidProcessTextId: null, autoStartedAndroidProcessTextId: null });
     stopNativeRenewal?.();
     stopNativeRenewal = null;
     selectionSessionRefresh = null;
@@ -299,7 +309,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     } catch {
       if (sessionGeneration !== bootGen) return;
       set({
-        user: null, deviceId: null, providers: [], selectedProviderId: null,
+        user: null, deviceId: null, providers: [], providersReady: false, selectedProviderId: null,
         selectedModelId: null, activeConversationId: null, composerQuote: null,
         composerAttachments: [], streamingAbort: null, streamingConversationId: null,
         wsStatus: "disconnected", sync: createInitialSyncSnapshot(),
@@ -312,8 +322,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     if (nativeBridge.isReadOnlyCredentialWindow() && !currentAdapter.isMock) {
       selectionSessionUnlisten = nativeBridge.onMacSelectionToolbarShow(() => {
-        void get().refreshSelectionSession().catch(() => {
-          get().showToast("error", "无法同步主窗口登录状态，请稍后重试");
+        void get().refreshSelectionSession().catch((error: unknown) => {
+          get().showToast("error", error instanceof Error ? error.message : "请回到主窗口刷新登录状态");
         });
       });
     }
@@ -328,11 +338,14 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           set({
             launchMode: "process_text_sheet",
             activeAndroidProcessText: intent.payload,
+            activeAndroidProcessTextId: intent.id,
           });
         } else if (intent.kind === "open_conversation") {
           applyWindowTransparencyClass("main");
           set({
             launchMode: "main",
+            activeAndroidProcessText: null,
+            activeAndroidProcessTextId: null,
             sidebarTab: "chat",
             activeConversationId: intent.payload.conversationId,
           });
@@ -397,6 +410,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           deviceId: null,
           wsStatus: "disconnected",
           providers: [],
+          providersReady: false,
           selectedProviderId: null,
           selectedModelId: null,
           activeConversationId: null,
@@ -416,6 +430,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         deviceId: null,
         wsStatus: "disconnected",
         providers: [],
+        providersReady: false,
         selectedProviderId: null,
         selectedModelId: null,
         activeConversationId: null,
@@ -438,6 +453,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   },
 
   async completeAuthenticatedSession(user, deviceId) {
+    const switchedOwner = get().user !== null && (get().user?.id !== user.id || get().deviceId !== deviceId);
     // Advance session generation and immediately dispose previous stream/WS/SyncEngine + adapter fetches (GPT Blocker #1 & rev 6)
     const myGen = ++sessionGeneration;
     stopNativeRenewal?.();
@@ -493,6 +509,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       authLoading: false,
       booted: true,
       providers: [],
+      providersReady: false,
+      ...(switchedOwner ? { activeAndroidProcessText: null, activeAndroidProcessTextId: null, autoStartedAndroidProcessTextId: null } : {}),
       selectedProviderId: null,
       selectedModelId: null,
       activeConversationId: initialFirstChat?.id ?? null,
@@ -665,6 +683,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       deviceId: null,
       wsStatus: "disconnected",
       providers: [],
+      providersReady: false,
+      activeAndroidProcessText: null,
+      activeAndroidProcessTextId: null,
+      autoStartedAndroidProcessTextId: null,
       selectedProviderId: null,
       selectedModelId: null,
       activeConversationId: null,
@@ -716,6 +738,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       deviceId: null,
       wsStatus: "disconnected",
       providers: [],
+      providersReady: false,
+      activeAndroidProcessText: null,
+      activeAndroidProcessTextId: null,
+      autoStartedAndroidProcessTextId: null,
       selectedProviderId: null,
       selectedModelId: null,
       activeConversationId: null,
@@ -1349,21 +1375,26 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     if (!nativeBridge.isReadOnlyCredentialWindow() || currentAdapter.isMock) return;
     if (selectionSessionRefresh) return selectionSessionRefresh;
     const adapter = currentAdapter;
-    const loadGen = sessionGeneration;
-    // Prevent an old identity's in-flight requests from observing a new cache.
-    adapter.advanceSessionGeneration();
-    get().streamingAbort?.abort();
+    let loadGen = sessionGeneration;
     const refresh = (async () => {
-      await nativeBridge.reloadSecureCredentials();
+      await nativeBridge.reloadSecureCredentials(undefined, (next) => {
+        if (sessionGeneration !== loadGen || currentAdapter !== adapter) return false;
+        if ((get().user?.id ?? null) !== (next?.user.id ?? null) || get().deviceId !== (next?.deviceId ?? null)) {
+          // Invalidate old-owner requests before the shared vault cache changes.
+          // A token rotation for the same owner must leave pending HTTP pushes alive.
+          clearSessionView();
+          loadGen = sessionGeneration;
+        }
+        return true;
+      });
       if (sessionGeneration !== loadGen || currentAdapter !== adapter) return;
       const tokens = sessionStorageVault.getNativeTokens();
       if (!tokens) {
-        if (get().user || activeSyncEngine) clearSessionView();
         return;
       }
       const sameSession = get().user?.id === tokens.user.id && get().deviceId === tokens.deviceId &&
         activeSyncEngine && !activeSyncEngine.isDisposed();
-      if (!sameSession) clearSessionView();
+      if (sameSession && get().providersReady) return;
       const requestGen = sessionGeneration;
       const me = await adapter.getMe();
       if (sessionGeneration !== requestGen || currentAdapter !== adapter) return;
@@ -1371,13 +1402,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         clearSessionView();
         return;
       }
-      if (!sameSession) {
-        await get().completeAuthenticatedSession(me.user, me.deviceId);
-      } else {
-        set({ user: me.user });
-        await get().refreshProviders();
-        if (isSessionCurrent(requestGen, me.user.id)) await activeSyncEngine?.pullDelta();
-      }
+      await get().completeAuthenticatedSession(me.user, me.deviceId);
     })();
     selectionSessionRefresh = refresh;
     try {
@@ -1385,6 +1410,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     } finally {
       if (selectionSessionRefresh === refresh) selectionSessionRefresh = null;
     }
+  },
+
+  claimAndroidProcessTextAutoRun(intentId) {
+    const state = get();
+    if (!state.user || !state.providersReady || state.activeAndroidProcessTextId !== intentId || state.autoStartedAndroidProcessTextId === intentId) return false;
+    set({ autoStartedAndroidProcessTextId: intentId });
+    return true;
   },
 
   async runSelectionStream({
@@ -1395,13 +1427,18 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     existingConversationId,
     onChunk,
     isCurrent,
+    preparedSession,
   }) {
     const beforeUser = get().user?.id;
     const beforeDevice = get().deviceId;
     try {
-      await get().refreshSelectionSession();
-    } catch {
-      get().showToast("error", "无法同步主窗口登录状态，请稍后重试");
+      // MacSelectionPanel already reconciles before resolving its fresh preset.
+      // Direct store callers still reconcile, and a superseded owner cannot skip it.
+      if (!preparedSession || preparedSession.userId !== beforeUser || preparedSession.deviceId !== beforeDevice || !get().providersReady) {
+        await get().refreshSelectionSession();
+      }
+    } catch (error) {
+      get().showToast("error", error instanceof Error ? error.message : "请回到主窗口刷新登录状态");
       return null;
     }
     if (isCurrent && !isCurrent()) return null;
@@ -1699,6 +1736,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       }
       return {
         providers: list,
+        providersReady: true,
         selectedProviderId: providerId,
         selectedModelId: modelId,
       };

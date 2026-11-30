@@ -56,7 +56,8 @@ export const MacSelectionPanel: React.FC = () => {
       setExpandedPreset(null);
       setConversationId(null);
       conversationOwner.current = null;
-      setSessionLoading(true);
+      const state = useAppStore.getState();
+      setSessionLoading(!state.user || !state.providersReady);
       void refreshSelectionSession().catch(() => undefined).finally(() => {
         if (selectionVersion.current === version) setSessionLoading(false);
       });
@@ -105,8 +106,8 @@ export const MacSelectionPanel: React.FC = () => {
     const version = selectionVersion.current;
     try {
       await refreshSelectionSession();
-    } catch {
-      useAppStore.getState().showToast("error", "无法同步主窗口登录状态，请稍后重试");
+    } catch (error) {
+      useAppStore.getState().showToast("error", error instanceof Error ? error.message : "请回到主窗口刷新登录状态");
       return;
     }
     if (selectionVersion.current !== version) return;
@@ -141,6 +142,7 @@ export const MacSelectionPanel: React.FC = () => {
       existingConversationId: nextConvId,
       onChunk: throttledResize,
       isCurrent: () => selectionVersion.current === version,
+      ...(state.user && state.deviceId ? { preparedSession: { userId: state.user.id, deviceId: state.deviceId } } : {}),
     });
     if (selectionVersion.current !== version) return;
     if (result) setConversationId(result.conversationId);
