@@ -8,17 +8,46 @@ from pathlib import Path
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 
 
-def command(args, *, check=True):
-    result = subprocess.run(args, capture_output=True, text=True)
+def command(args, *, check=True, timeout=60):
+    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, start_new_session=True)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+        result = subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        # Kill sudo and its security child together, so inherited pipes cannot
+        # keep communicate() blocked after a trust-settings operation stalls.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            try:
+                subprocess.run(["sudo", "-n", "/bin/kill", "-KILL", f"-{process.pid}"],
+                               capture_output=True, timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        try:
+            stdout, stderr = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            # Never propagate TimeoutExpired: its text includes the complete
+            # command line, which can contain certificate passwords.
+            stdout, stderr = "", ""
+            process.stdout.close()
+            process.stderr.close()
+        result = subprocess.CompletedProcess(args, 124, stdout, stderr)
     if check and result.returncode:
         # security arguments contain passwords; never include the command or
         # captured output in exceptions or CI logs.
         raise RuntimeError(f"{args[0]} {args[1]} failed (exit {result.returncode})")
+    if not check and result.returncode:
+        print(f"::warning::{args[0]} {args[1]} did not complete (exit {result.returncode})")
     return result
 
 
@@ -83,12 +112,16 @@ def cleanup():
     if not state_path().exists():
         return
     state = json.loads(state_path().read_text())
-    if state["trusted"]:
-        command(["sudo", "-n", "security", "remove-trusted-cert", "-d", state["certificate"]], check=False)
-    command(["security", "list-keychains", "-d", "user", "-s", *state["original"]], check=False)
-    command(["security", "delete-keychain", state["keychain"]], check=False)
-    shutil.rmtree(state["directory"], ignore_errors=True)
-    state_path().unlink(missing_ok=True)
+    try:
+        if state["trusted"]:
+            command(["sudo", "-n", "security", "remove-trusted-cert", "-d", state["certificate"]],
+                    check=False, timeout=20)
+        command(["security", "list-keychains", "-d", "user", "-s", *state["original"]],
+                check=False, timeout=20)
+        command(["security", "delete-keychain", state["keychain"]], check=False, timeout=20)
+    finally:
+        shutil.rmtree(state["directory"], ignore_errors=True)
+        state_path().unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

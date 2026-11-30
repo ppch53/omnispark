@@ -106,7 +106,6 @@ jobs:
           APPLE_CERTIFICATE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
           APPLE_SIGNING_IDENTITY: ${{ github.event_name != 'pull_request' && secrets.MACOS_SIGNING_IDENTITY || '' }}
         run: |
-          trap 'python3 apps/client/src-tauri/scripts/macos-signing.py cleanup' EXIT
           if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY
             echo "::notice::No signing certificate configured; the bundle is ad-hoc signed"
@@ -137,6 +136,10 @@ jobs:
           name: omnispark-macos
           path: dist-native/*.dmg
           if-no-files-found: error
+      - name: Clean up signing material
+        if: always()
+        timeout-minutes: 2
+        run: python3 apps/client/src-tauri/scripts/macos-signing.py cleanup
 
   android:
     name: Android apk
