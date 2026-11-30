@@ -7,9 +7,11 @@ import {
   AlertCircle,
   ChevronDown,
   ChevronRight,
+  Clock,
   ExternalLink,
   FileText,
   Globe,
+  Image as ImageIcon,
   Languages,
   Lightbulb,
   Loader2,
@@ -118,16 +120,13 @@ export const MessageList: React.FC = () => {
 
   if (!activeConversationId || messages.length === 0) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
-        <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-line bg-canvas-surface text-accent shadow-soft">
-          <Sparkles className="h-6 w-6" />
+      <div className="flex flex-1 flex-col items-center justify-center px-6 text-center select-none">
+        <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-2xl border border-line/80 bg-canvas-surface text-accent shadow-soft">
+          <Sparkles className="h-4 w-4" />
         </div>
-        <h2 className="text-lg font-semibold tracking-tight text-ink">
-          纯净、极速的富文本 AI 工作台
-        </h2>
-        <p className="mt-1.5 max-w-md text-sm leading-relaxed text-ink-secondary">
-          支持所见即所得富文本提问、粘贴截图与 PDF/DOCX/MD 文档解析、单步 SearXNG 免 Key 搜索，以及在任意 AI 回复中直接划选句子触发局部追问。
-        </p>
+        <span className="text-sm font-medium tracking-tight text-ink-muted">
+          OmniSpark
+        </span>
       </div>
     );
   }
@@ -137,29 +136,30 @@ export const MessageList: React.FC = () => {
       ref={containerRef}
       className="relative flex-1 overflow-y-auto px-4 py-6 sm:px-6"
     >
-      {/* Banner if viewing an unpromoted 7-day temporary selection conversation */}
+      {/* Quiet banner for unpromoted temporary selection conversation */}
       {activeConv?.type === "selection" ? (
-        <div className="mx-auto mb-5 flex max-w-3xl flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300">
-          <span>
-            当前为 7 天临时划词记录（到期自动销毁不留痕迹）。若需永久保留并深入讨论，请点击右侧升级。
-          </span>
+        <div className="mx-auto mb-5 flex max-w-3xl items-center justify-between gap-3 rounded-xl border border-line/80 bg-canvas-subtle/70 px-3.5 py-2 text-xs">
+          <div className="flex items-center gap-2 text-ink-secondary">
+            <Clock className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+            <span>临时划词记录</span>
+          </div>
           <button
             type="button"
             onClick={() => void promoteSelectionConversation(activeConv.id)}
-            className="rounded-lg bg-accent px-3 py-1 font-medium text-white hover:bg-accent-hover"
+            className="rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-white transition-colors hover:bg-accent-hover"
           >
-            💬 续聊转存为正式对话
+            转为正式对话
           </button>
         </div>
       ) : null}
 
-      {/* Floating In-Reply Selection Action Pill: [ 💬 引用追问 | 🌐 翻译 | 💡 解释 ] */}
+      {/* Floating In-Reply Selection Action Pill */}
       {floatingQuoteBar ? (
         <div
           data-reply-selection-bar="true"
           data-testid="in-reply-selection-bar"
           style={{ top: floatingQuoteBar.top, left: floatingQuoteBar.left }}
-          className="absolute z-30 inline-flex items-center gap-0.5 rounded-full border border-line-strong bg-canvas-elevated px-1.5 py-1 text-xs font-medium text-ink shadow-floating"
+          className="absolute z-30 inline-flex items-center gap-0.5 rounded-full border border-line-strong/80 bg-canvas-elevated/95 px-1.5 py-1 text-xs font-medium text-ink shadow-floating backdrop-blur-md"
         >
           <button
             type="button"
@@ -171,7 +171,7 @@ export const MessageList: React.FC = () => {
               setFloatingQuoteBar(null);
               window.getSelection()?.removeAllRanges();
             }}
-            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 hover:bg-accent-soft hover:text-accent"
+            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 transition-colors hover:bg-accent-soft hover:text-accent"
           >
             <MessageSquareQuote className="h-3.5 w-3.5" />
             <span>引用追问</span>
@@ -180,7 +180,7 @@ export const MessageList: React.FC = () => {
           <button
             type="button"
             onClick={() => void triggerQuickFollowUp("translate")}
-            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 hover:bg-accent-soft hover:text-accent"
+            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 transition-colors hover:bg-accent-soft hover:text-accent"
           >
             <Languages className="h-3.5 w-3.5" />
             <span>翻译</span>
@@ -189,7 +189,7 @@ export const MessageList: React.FC = () => {
           <button
             type="button"
             onClick={() => void triggerQuickFollowUp("explain")}
-            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 hover:bg-accent-soft hover:text-accent"
+            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 transition-colors hover:bg-accent-soft hover:text-accent"
           >
             <Lightbulb className="h-3.5 w-3.5" />
             <span>解释</span>
@@ -197,7 +197,7 @@ export const MessageList: React.FC = () => {
         </div>
       ) : null}
 
-      <div className="mx-auto max-w-3xl space-y-5">
+      <div className="mx-auto max-w-3xl space-y-6">
         {messages.map((msg) => (
           <MessageRow
             key={msg.id}
@@ -222,16 +222,16 @@ const MessageRow: React.FC<{
   if (message.role === "user") {
     return (
       <article className="flex justify-end">
-        <div className="max-w-[86%] rounded-2xl rounded-br-md border border-line bg-canvas-subtle px-4 py-3 text-ink shadow-sm">
+        <div className="max-w-[85%] rounded-2xl rounded-br-sm border border-line/60 bg-canvas-subtle/90 px-4 py-2.5 text-ink">
           {message.quote ? (
-            <div className="mb-2 flex items-start gap-1.5 rounded-lg border-l-2 border-accent bg-canvas-surface/80 px-2.5 py-1.5 text-xs text-ink-secondary">
+            <div className="mb-2 flex items-start gap-1.5 rounded-lg border-l-2 border-accent/70 bg-canvas-surface/75 px-2.5 py-1.5 text-xs text-ink-secondary">
               <Quote className="mt-0.5 h-3 w-3 shrink-0 text-accent" />
               <span className="line-clamp-3">{message.quote.snippet}</span>
             </div>
           ) : null}
 
           {message.attachments.length > 0 ? (
-            <div className="mb-2.5 flex flex-wrap gap-2">
+            <div className="mb-2 flex flex-wrap gap-2">
               {message.attachments.map((att) => (
                 <MessageAttachmentView key={att.id} attachment={att} />
               ))}
@@ -256,15 +256,12 @@ const MessageRow: React.FC<{
             onAssistantMouseUp(message.id, bubbleRef.current);
           }
         }}
-        className="w-full rounded-2xl border border-line/80 bg-canvas-surface px-4 py-3.5 shadow-soft sm:px-5"
+        className="w-full px-1 py-1"
       >
         {/* Top Web Search Citations Strip */}
         {message.citations.length > 0 ? (
-          <div className="mb-3 flex flex-wrap items-center gap-1.5 border-b border-line/70 pb-2.5">
-            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-ink-muted">
-              <Globe className="h-3 w-3 text-accent" />
-              <span>参考来源：</span>
-            </span>
+          <div className="mb-3 flex flex-wrap items-center gap-1.5">
+            <Globe className="h-3.5 w-3.5 shrink-0 text-ink-muted" aria-hidden="true" />
             {message.citations.map((cit) => {
               const checkedUrl = SafeHttpUrlSchema.safeParse(cit.url);
               if (!checkedUrl.success) {
@@ -272,10 +269,10 @@ const MessageRow: React.FC<{
                   <span
                     key={`${cit.index}-${cit.url}`}
                     data-testid="blocked-citation-url"
-                    title="已拦截不安全引用链接"
-                    className="inline-flex max-w-[220px] items-center gap-1 truncate rounded-full border border-line bg-canvas-subtle px-2.5 py-0.5 text-[11px] font-medium text-ink-muted"
+                    title="链接不可用"
+                    className="inline-flex max-w-[220px] items-center gap-1 truncate rounded-full border border-line/70 bg-canvas-subtle/70 px-2 py-0.5 text-[11px] font-medium text-ink-muted"
                   >
-                    <span className="font-mono text-[10px]">[{cit.index}]</span>
+                    <span className="font-mono text-[10px]">{cit.index}</span>
                     <span className="truncate">{cit.domain || cit.title}</span>
                   </span>
                 );
@@ -287,13 +284,13 @@ const MessageRow: React.FC<{
                   target="_blank"
                   rel="noopener noreferrer"
                   title={cit.snippet || cit.title}
-                  className="inline-flex max-w-[220px] items-center gap-1 truncate rounded-full border border-line bg-canvas-subtle px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-accent hover:text-accent"
+                  className="inline-flex max-w-[220px] items-center gap-1 truncate rounded-full border border-line/80 bg-canvas-surface px-2 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink"
                 >
                   <span className="font-mono text-[10px] text-accent">
-                    [{cit.index}]
+                    {cit.index}
                   </span>
                   <span className="truncate">{cit.domain || cit.title}</span>
-                  <ExternalLink className="h-2.5 w-2.5 shrink-0 opacity-60" />
+                  <ExternalLink className="h-2.5 w-2.5 shrink-0 opacity-50" />
                 </a>
               );
             })}
@@ -302,22 +299,23 @@ const MessageRow: React.FC<{
 
         {/* Default-Collapsed Reasoning Trace */}
         {message.reasoning ? (
-          <div className="mb-3 rounded-xl border border-line/80 bg-canvas-subtle/60">
+          <div className="mb-3">
             <button
               type="button"
               aria-expanded={reasoningOpen}
+              aria-label={reasoningOpen ? "思考过程（点击收起）" : "思考过程（点击展开）"}
               onClick={() => setReasoningOpen((v) => !v)}
-              className="flex w-full items-center justify-between px-3 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink"
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-ink-muted transition-colors hover:bg-canvas-subtle hover:text-ink-secondary"
             >
-              <span>思考过程（点击{reasoningOpen ? "收起" : "展开"}）</span>
               {reasoningOpen ? (
                 <ChevronDown className="h-3.5 w-3.5" />
               ) : (
                 <ChevronRight className="h-3.5 w-3.5" />
               )}
+              <span>思考过程</span>
             </button>
             {reasoningOpen ? (
-              <div className="border-t border-line/60 px-3 py-2 text-xs leading-relaxed text-ink-secondary whitespace-pre-wrap">
+              <div className="mt-1.5 border-l-2 border-line pl-3 py-0.5 text-xs leading-relaxed text-ink-secondary whitespace-pre-wrap">
                 {message.reasoning}
               </div>
             ) : null}
@@ -328,34 +326,33 @@ const MessageRow: React.FC<{
         {isRemoteStreamingPlaceholder ? (
           <div
             data-testid="remote-streaming-placeholder"
-            className="flex items-center gap-2 py-1 text-xs text-ink-secondary"
+            className="flex items-center gap-2 py-1 text-xs text-ink-muted"
           >
             <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
-            <span>其他设备正在生成回复中，完成后将自动同步…</span>
+            <span>其他设备生成中…</span>
           </div>
         ) : message.contentMarkdown ? (
           <SafeMarkdown markdown={message.contentMarkdown} />
         ) : message.status === "streaming" ? (
-          <div className="flex items-center gap-2 py-1 text-xs text-ink-secondary">
+          <div className="flex items-center gap-2 py-1 text-xs text-ink-muted">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
-            <span>正在思考并生成回复…</span>
+            <span>生成中…</span>
           </div>
         ) : null}
 
         {message.status === "error" && message.errorMessage ? (
           <div
             role="alert"
-            className="mt-2 flex items-center gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-400"
+            className="mt-2.5 flex items-center gap-2 rounded-xl border border-red-500/25 bg-red-500/[0.07] px-3 py-2 text-xs text-red-600 dark:text-red-400"
           >
-            <AlertCircle className="h-4 w-4 shrink-0" />
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
             <span>{message.errorMessage}</span>
           </div>
         ) : null}
 
         {message.modelId ? (
-          <div className="mt-2.5 flex items-center justify-between text-[11px] text-ink-muted">
-            <span className="font-mono">{message.modelId}</span>
-            <span className="opacity-70">划选回复内任意文字可快速引用追问</span>
+          <div className="mt-2 text-[11px] font-mono text-ink-muted/75">
+            {message.modelId}
           </div>
         ) : null}
       </div>
@@ -392,7 +389,7 @@ const MessageAttachmentView: React.FC<{ attachment: Attachment }> = ({
         href={signedUrl}
         target="_blank"
         rel="noopener noreferrer"
-        className="block overflow-hidden rounded-xl border border-line"
+        className="block overflow-hidden rounded-xl border border-line/80"
       >
         <img
           src={signedUrl}
@@ -401,15 +398,16 @@ const MessageAttachmentView: React.FC<{ attachment: Attachment }> = ({
         />
       </a>
     ) : (
-      <span className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-canvas px-2.5 py-1 text-xs text-ink-secondary">
-        <span>🖼️ {attachment.filename}</span>
+      <span className="inline-flex items-center gap-1.5 rounded-lg border border-line/80 bg-canvas-surface px-2.5 py-1 text-xs text-ink-secondary">
+        <ImageIcon className="h-3.5 w-3.5 text-ink-muted" />
+        <span className="max-w-[180px] truncate">{attachment.filename}</span>
       </span>
     );
   }
 
   return (
-    <span className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-canvas px-2.5 py-1.5 text-xs text-ink">
-      <FileText className="h-3.5 w-3.5 text-accent" />
+    <span className="inline-flex items-center gap-1.5 rounded-lg border border-line/80 bg-canvas-surface px-2.5 py-1.5 text-xs text-ink">
+      <FileText className="h-3.5 w-3.5 text-ink-secondary" />
       <span className="max-w-[180px] truncate font-medium">{attachment.filename}</span>
     </span>
   );

@@ -129,4 +129,59 @@ describe("PR9 selection error redaction", () => {
     expect(useAppStore.getState().toastMessage?.text).toBe(expected);
     expect(screen.queryByText(/private\.invalid|Load failed|HTTP 503|secret/)).toBeNull();
   });
+
+  it("silently ignores passive 30s background refresh network errors without showing an unprompted toast", async () => {
+    let clock = Date.parse("2026-11-30T10:00:00Z");
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    const f = polishRuntime();
+    const base = f.fetchMock.getMockImplementation()!;
+    let offline = false;
+    f.fetchMock.mockImplementation(async (input, init) => {
+      if (!offline) return base(input, init);
+      f.requests.push({ path: new URL(String(input)).pathname, init });
+      throw new TypeError("Load failed");
+    });
+    await useAppStore.getState().boot(f.adapter);
+    render(<MacSelectionPanel />);
+
+    offline = true;
+    f.requests.length = 0;
+    clock += 30_000;
+    await act(async () => {
+      f.emit("native://selection-toolbar-show", toolbarEvent);
+      await useAppStore.getState().refreshSelectionSession();
+    });
+    await vi.waitFor(() => {
+      expect(f.requests.some((r) => r.path === "/api/providers")).toBe(true);
+    });
+    await act(async () => { await Promise.resolve(); });
+    expect(useAppStore.getState().toastMessage).toBeNull();
+    expect(screen.getByTestId("mac-preset-translate")).not.toBeDisabled();
+  });
+
+  it("still surfaces main_window_refresh_required from 30s background refresh", async () => {
+    let clock = Date.parse("2026-11-30T10:00:00Z");
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    const f = polishRuntime();
+    const base = f.fetchMock.getMockImplementation()!;
+    let expired = false;
+    f.fetchMock.mockImplementation(async (input, init) => {
+      if (!expired) return base(input, init);
+      f.requests.push({ path: new URL(String(input)).pathname, init });
+      return Response.json({ error: { code: "unauthorized", message: "Expired" } }, { status: 401 });
+    });
+    await useAppStore.getState().boot(f.adapter);
+    render(<MacSelectionPanel />);
+
+    expired = true;
+    f.requests.length = 0;
+    clock += 30_000;
+    await act(async () => {
+      f.emit("native://selection-toolbar-show", toolbarEvent);
+      await useAppStore.getState().refreshSelectionSession();
+    });
+    await vi.waitFor(() => {
+      expect(useAppStore.getState().toastMessage?.text).toBe("请回到主窗口刷新登录状态");
+    });
+  });
 });

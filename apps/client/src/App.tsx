@@ -26,7 +26,6 @@ export const App: React.FC = () => {
   const authLoading = useAppStore((s) => s.authLoading);
   const user = useAppStore((s) => s.user);
   const launchMode = useAppStore((s) => s.launchMode);
-  const capabilities = useAppStore((s) => s.capabilities);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
   const conversations = useAppStore((s) => s.sync.conversations);
   const preferences = useAppStore((s) => s.sync.preferences);
@@ -59,10 +58,10 @@ export const App: React.FC = () => {
 
   if (!booted || authLoading) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-canvas text-ink-secondary">
-        <div className="flex items-center gap-2 text-sm">
+      <div className="flex min-h-screen items-center justify-center bg-canvas text-ink-muted">
+        <div className="flex items-center gap-2 text-xs">
           <Loader2 className="h-4 w-4 animate-spin text-accent" />
-          <span>正在连接 OmniSpark 同步工作台…</span>
+          <span>连接中…</span>
         </div>
       </div>
     );
@@ -115,21 +114,21 @@ export const App: React.FC = () => {
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="移动端对话抽屉"
+          aria-label="对话列表"
           onClick={(e) => {
             if (e.target === e.currentTarget) setMobileDrawerOpen(false);
           }}
-          className="fixed inset-0 z-40 flex bg-black/40 backdrop-blur-[1px] lg:hidden"
+          className="fixed inset-0 z-40 flex bg-black/35 backdrop-blur-[1px] lg:hidden"
         >
           <div className="relative flex h-full">
             <WorkspaceSidebar />
             <button
               type="button"
               onClick={() => setMobileDrawerOpen(false)}
-              className="m-3 h-8 w-8 rounded-full bg-canvas-surface p-1.5 text-ink shadow-md"
+              className="m-3 flex h-8 w-8 items-center justify-center rounded-full bg-canvas-surface text-ink-secondary shadow-md hover:text-ink"
               aria-label="收起侧栏"
             >
-              <X className="h-5 w-5" />
+              <X className="h-4 w-4" />
             </button>
           </div>
         </div>
@@ -138,50 +137,53 @@ export const App: React.FC = () => {
       {/* Center Main Workspace */}
       <main className="flex min-w-0 flex-1 flex-col">
         {/* Top Frosted Workspace Bar */}
-        <header className="flex h-13 shrink-0 items-center justify-between border-b border-line bg-canvas-surface/80 px-4 backdrop-blur-md">
-          <div className="flex min-w-0 items-center gap-2.5">
+        <header className="flex h-12 shrink-0 items-center justify-between border-b border-line/60 bg-canvas/85 px-4 backdrop-blur-md">
+          <div className="flex min-w-0 items-center gap-2">
             <button
               id="btn-mobile-drawer"
               type="button"
               onClick={() => setMobileDrawerOpen(true)}
-              className="rounded-lg p-1.5 text-ink-secondary hover:bg-canvas-subtle lg:hidden"
+              className="rounded-lg p-1.5 text-ink-secondary transition-colors hover:bg-canvas-subtle hover:text-ink lg:hidden"
               aria-label="打开对话列表"
             >
               <Menu className="h-4 w-4" />
             </button>
-            <h1 className="truncate text-sm font-semibold tracking-tight text-ink">
-              {activeConv?.title ?? "新对话 · OmniSpark"}
+            <h1
+              className={`truncate text-sm font-medium tracking-tight ${
+                activeConv?.title ? "text-ink" : "text-ink-muted"
+              }`}
+            >
+              {activeConv?.title ?? "新对话"}
             </h1>
-            {capabilities.platform === "ios" ? (
-              <span className="hidden rounded-full bg-canvas-subtle px-2 py-0.5 text-[10px] font-medium text-ink-muted sm:inline-block">
-                iOS SideStore 单 ID
-              </span>
-            ) : null}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
             {adapter.isMock && !nativeBridge.isNativeTauri() ? (
               <button
                 id="btn-toggle-m1-demo-bar"
                 type="button"
                 onClick={() => setDemoBarOpen((v) => !v)}
-                className="inline-flex items-center gap-1 rounded-full border border-line bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:border-accent hover:text-accent"
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors ${
+                  demoBarOpen
+                    ? "bg-accent-soft text-accent"
+                    : "text-ink-muted hover:bg-canvas-subtle hover:text-ink"
+                }`}
               >
-                <FlaskConical className="h-3 w-3" />
-                <span>多端/权限预览</span>
+                <FlaskConical className="h-3.5 w-3.5" />
+                <span>预览</span>
               </button>
             ) : null}
 
             <button
               id="btn-quick-theme-toggle"
               type="button"
-              title="切换亮暗主题"
+              title="切换主题"
               onClick={() =>
                 void updatePreferences({
                   theme: currentTheme === "dark" ? "light" : "dark",
                 })
               }
-              className="rounded-lg p-1.5 text-ink-secondary hover:bg-canvas-subtle hover:text-ink"
+              className="rounded-lg p-1.5 text-ink-muted transition-colors hover:bg-canvas-subtle hover:text-ink"
               aria-label="切换亮暗主题"
             >
               {currentTheme === "dark" ? (
@@ -195,61 +197,57 @@ export const App: React.FC = () => {
 
         {/* Optional M1 Browser Simulator Bar for Reviewing All Views & Sync Reset */}
         {demoBarOpen && adapter.isMock && !nativeBridge.isNativeTauri() ? (
-          <div className="flex flex-wrap items-center gap-2 border-b border-line bg-canvas-subtle/80 px-4 py-2 text-xs">
-            <span className="font-semibold text-ink">M1 交互验收快速切换：</span>
+          <div className="flex flex-wrap items-center gap-1.5 border-b border-line/70 bg-canvas-subtle/70 px-4 py-1.5 text-xs">
             <button
               type="button"
               onClick={() => void setLaunchPreviewEnvironment("selection_panel", "macos")}
-              className="rounded-lg border border-line bg-canvas-surface px-2.5 py-1 hover:border-accent hover:text-accent"
+              className="rounded-lg border border-line/80 bg-canvas-surface px-2.5 py-1 text-ink-secondary transition-colors hover:text-ink"
             >
-              预览 macOS 划词胶囊条
+              macOS 划词
             </button>
             <button
               type="button"
               onClick={() =>
                 void setLaunchPreviewEnvironment("process_text_sheet", "android")
               }
-              className="rounded-lg border border-line bg-canvas-surface px-2.5 py-1 hover:border-accent hover:text-accent"
+              className="rounded-lg border border-line/80 bg-canvas-surface px-2.5 py-1 text-ink-secondary transition-colors hover:text-ink"
             >
-              预览 Android 半屏划词卡
+              Android 半屏卡
             </button>
             <button
               type="button"
               onClick={() => void setLaunchPreviewEnvironment("main", "ios")}
-              className="rounded-lg border border-line bg-canvas-surface px-2.5 py-1 hover:border-accent hover:text-accent"
+              className="rounded-lg border border-line/80 bg-canvas-surface px-2.5 py-1 text-ink-secondary transition-colors hover:text-ink"
             >
-              切为 iOS SideStore 能力集
+              iOS
             </button>
             <button
               type="button"
               onClick={() => void setLaunchPreviewEnvironment("main", "macos")}
-              className="rounded-lg border border-line bg-canvas-surface px-2.5 py-1 hover:border-accent hover:text-accent"
+              className="rounded-lg border border-line/80 bg-canvas-surface px-2.5 py-1 text-ink-secondary transition-colors hover:text-ink"
             >
-              切为 macOS 桌面能力集
+              macOS
             </button>
-            <span className="h-3.5 w-px bg-line" />
+            <span className="mx-0.5 h-3.5 w-px bg-line" aria-hidden="true" />
             <button
               type="button"
               onClick={() =>
                 void switchMockAccountRole(user.role === "admin" ? "member" : "admin")
               }
-              className="rounded-lg border border-line bg-canvas-surface px-2.5 py-1 font-medium text-accent"
+              className="rounded-lg border border-line/80 bg-canvas-surface px-2.5 py-1 font-medium text-accent transition-colors hover:bg-accent-soft"
             >
-              切换账号 ({user.role === "admin" ? "当前 Admin → 切 Member" : "当前 Member → 切 Admin"})
+              {user.role === "admin" ? "切至成员" : "切至管理员"}
             </button>
             <button
               type="button"
               onClick={() => {
-                const nextEpoch = mockBackendInstance.simulateSnapshotEpochRollback();
-                showToast(
-                  "info",
-                  `已模拟 R2 快照回滚，世代轮换为 ${nextEpoch}，已自动触发 mode=full 重置同步`,
-                );
+                mockBackendInstance.simulateSnapshotEpochRollback();
+                showToast("info", "已重置同步快照");
               }}
-              className="inline-flex items-center gap-1 rounded-lg border border-line bg-canvas-surface px-2.5 py-1 text-ink-secondary hover:text-ink"
+              className="inline-flex items-center gap-1 rounded-lg border border-line/80 bg-canvas-surface px-2.5 py-1 text-ink-secondary transition-colors hover:text-ink"
             >
               <RefreshCcw className="h-3 w-3" />
-              <span>模拟快照世代重置</span>
+              <span>快照重置</span>
             </button>
           </div>
         ) : null}
@@ -258,7 +256,7 @@ export const App: React.FC = () => {
         <MessageList />
 
         {/* Bottom Rich Composer */}
-        <div className="shrink-0 px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6">
+        <div className="shrink-0 px-3 pt-1.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] sm:px-6">
           <RichComposer />
         </div>
       </main>
@@ -275,10 +273,10 @@ const ToastOverlay: React.FC = () => {
     <div
       role="status"
       aria-live="polite"
-      className="fixed top-4 right-4 z-[60] flex max-w-sm items-center gap-2.5 rounded-xl border border-line bg-canvas-elevated px-4 py-2.5 text-xs font-medium text-ink shadow-floating"
+      className="fixed top-4 right-4 z-[60] flex max-w-sm items-center gap-2 rounded-xl border border-line/80 bg-canvas-elevated/95 px-3.5 py-2 text-xs font-medium text-ink shadow-floating backdrop-blur-md"
     >
       <span
-        className={`h-2 w-2 shrink-0 rounded-full ${
+        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
           toastMessage.kind === "error"
             ? "bg-red-500"
             : toastMessage.kind === "success"
@@ -290,10 +288,10 @@ const ToastOverlay: React.FC = () => {
       <button
         type="button"
         onClick={clearToast}
-        className="ml-1 text-ink-muted hover:text-ink"
+        className="ml-0.5 rounded p-0.5 text-ink-muted transition-colors hover:text-ink"
         aria-label="关闭通知"
       >
-        <X className="h-3.5 w-3.5" />
+        <X className="h-3 w-3" />
       </button>
     </div>
   );

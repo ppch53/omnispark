@@ -41,16 +41,16 @@ export function resolveAllowedAttachmentFile(file: File):
   }
 
   if (mimeType === "image/svg+xml" || lowerName.endsWith(".svg")) {
-    return { ok: false, error: "安全策略禁止上传 SVG 矢量图，请使用 PNG / JPEG / WebP / GIF" };
+    return { ok: false, error: "不支持 SVG 格式" };
   }
   if (mimeType === "text/html" || lowerName.endsWith(".html") || lowerName.endsWith(".htm")) {
-    return { ok: false, error: "安全策略禁止上传 HTML 文件，仅支持 PDF / DOCX / TXT / MD" };
+    return { ok: false, error: "不支持 HTML 文件" };
   }
   if (file.size <= 0) {
-    return { ok: false, error: "无法上传空文件" };
+    return { ok: false, error: "文件为空" };
   }
   if (file.size > MAX_ATTACHMENT_BYTES) {
-    return { ok: false, error: "单个附件大小不能超过 15 MB" };
+    return { ok: false, error: "单个附件不能超过 15 MB" };
   }
 
   let kind: AttachmentKind | null = null;
@@ -63,7 +63,7 @@ export function resolveAllowedAttachmentFile(file: File):
   if (!kind) {
     return {
       ok: false,
-      error: `不支持的文件格式（${mimeType || file.name}），仅支持 PNG/JPG/WebP/GIF 图片或 PDF/DOCX/TXT/MD 文档`,
+      error: "不支持该文件格式",
     };
   }
 
