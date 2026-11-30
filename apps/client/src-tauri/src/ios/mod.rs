@@ -46,8 +46,10 @@ pub fn dispatch_main_ios<F: FnOnce() + Send + 'static>(f: F) {
 /// them. Installed once, before UIApplicationMain starts in `run`; the IMP is
 /// only ever invoked by UIKit on the main thread and cannot panic (no unwraps).
 pub fn install_scene_url_hook() {
+    use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Sel};
-    use objc2_ui_kit::UISceneConnectionOptions;
+    use objc2_foundation::NSSet;
+    use objc2_ui_kit::{UIOpenURLContext, UISceneConnectionOptions};
 
     type WillConnect =
         extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject);
@@ -64,11 +66,18 @@ pub fn install_scene_url_hook() {
             // the object really is the UISceneConnectionOptions for this scene
             let opts: &UISceneConnectionOptions =
                 unsafe { &*(options as *const UISceneConnectionOptions) };
-            for ctx in opts.URLContexts().iter() {
-                let abs = ctx.URL().absoluteString();
-                if let Some(abs) = abs {
-                    log::info!("scene connect url received");
-                    crate::handle_incoming_url(&abs.to_string());
+            // A normal iOS 27 launch can return nil here, despite UIKit's
+            // nonnull declaration. The generated non-optional getter panics
+            // across the scene callback and aborts before the first window.
+            let contexts: Option<Retained<NSSet<UIOpenURLContext>>> =
+                unsafe { objc2::msg_send![opts, URLContexts] };
+            if let Some(contexts) = contexts {
+                for ctx in contexts.iter() {
+                    let abs = ctx.URL().absoluteString();
+                    if let Some(abs) = abs {
+                        log::info!("scene connect url received");
+                        crate::handle_incoming_url(&abs.to_string());
+                    }
                 }
             }
         }
