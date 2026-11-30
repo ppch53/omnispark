@@ -1,6 +1,10 @@
 import { invoke as tauriCoreInvoke } from "@tauri-apps/api/core";
 import { listen as tauriEventListen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { registerSecureCredentialBackend } from "../lib/local-vault.js";
+import { NativeCredentialBackend } from "../lib/native-credential-backend.js";
 import {
+  AuthTokenResponseSchema,
   ExpandSelectionWindowPayloadSchema,
   ExpandSelectionWindowResponseSchema,
   LaunchContextSchema,
@@ -51,6 +55,7 @@ type UnlistenFn = () => void;
  * - In tests, allows deterministic simulation of real native `emit_to` events without DOM CustomEvent workarounds.
  */
 export interface TauriRuntimeAdapter {
+  getWindowLabel?: () => string;
   invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   listen: <T>(
     event: string,
@@ -59,6 +64,7 @@ export interface TauriRuntimeAdapter {
 }
 
 const defaultTauriRuntime: TauriRuntimeAdapter = {
+  getWindowLabel: () => getCurrentWindow().label,
   invoke: (cmd, args) => tauriCoreInvoke(cmd, args),
   listen: (event, handler) => tauriEventListen(event, handler),
 };
@@ -77,6 +83,8 @@ export class NativeBridgeService {
   private simulatedOverrideMode: LaunchContext["mode"] | null = null;
   private simulatedOverridePlatform: Platform | null = null;
   private customTauriRuntime: TauriRuntimeAdapter | null = null;
+  private credentialBackend: NativeCredentialBackend | null = null;
+  private credentialInitialization: Promise<void> | null = null;
   private readonly invocationLog: Array<{
     cmd: string;
     payload?: unknown;
@@ -89,6 +97,8 @@ export class NativeBridgeService {
    */
   setTauriRuntimeForTests(runtime: TauriRuntimeAdapter | null): void {
     this.customTauriRuntime = runtime;
+    this.credentialBackend = null;
+    this.credentialInitialization = null;
   }
 
   isNativeTauri(): boolean {
@@ -101,6 +111,71 @@ export class NativeBridgeService {
 
   private getTauriRuntime(): TauriRuntimeAdapter {
     return this.customTauriRuntime ?? defaultTauriRuntime;
+  }
+
+  /** Uses the native window label, never a URL parameter or Android launch mode. */
+  isMainWindow(): boolean {
+    if (!this.isNativeTauri()) return true;
+    try {
+      return this.getTauriRuntime().getWindowLabel?.() === "main";
+    } catch {
+      return false;
+    }
+  }
+
+  isReadOnlyCredentialWindow(): boolean {
+    return this.isNativeTauri() && !this.isMainWindow();
+  }
+
+  async initializeSecureCredentialStorage(): Promise<void> {
+    if (!this.isNativeTauri()) return;
+    if (!this.credentialInitialization) {
+      let backend = this.credentialBackend;
+      if (!backend) {
+        backend = new NativeCredentialBackend(this.getTauriRuntime(), this.isMainWindow());
+        this.credentialBackend = backend;
+        // Register before awaiting load so a concurrent logout can invalidate the
+        // pending snapshot and enqueue durable removals on the same backend.
+        registerSecureCredentialBackend(backend);
+      }
+      this.credentialInitialization = backend.hydrate().catch((error: unknown) => {
+        this.credentialInitialization = null;
+        throw error;
+      });
+    }
+    await this.credentialInitialization;
+  }
+
+  async reloadSecureCredentials(expectedSession?: { userId: string; deviceId: string }): Promise<void> {
+    await this.initializeSecureCredentialStorage();
+    await this.credentialBackend?.reload((entries) => {
+      if (!expectedSession) return true;
+      const raw = entries.get("session:native_tokens");
+      if (!raw) return true;
+      const tokens = AuthTokenResponseSchema.parse(JSON.parse(raw));
+      // Reject an account/device switch before replacing the view's cache.
+      return tokens.user.id === expectedSession.userId && tokens.deviceId === expectedSession.deviceId;
+    });
+  }
+
+  async openOAuthUrl(url: string): Promise<void> {
+    if (!this.isNativeTauri() || !this.isMainWindow()) {
+      throw new Error("请在主窗口发起原生登录");
+    }
+    // OAuth URLs and secure-store values never enter the diagnostic invocation log.
+    await this.getTauriRuntime().invoke("open_oauth_url", { payload: { url } });
+  }
+
+  async startOAuthLoopback(): Promise<{ port: number; redirectUri: string }> {
+    if (!this.isNativeTauri() || !this.isMainWindow()) {
+      throw new Error("请在主窗口发起原生登录");
+    }
+    const result = await this.getTauriRuntime().invoke<{ port: number; redirectUri: string }>("start_oauth_loopback");
+    if (!Number.isInteger(result?.port) || result.port < 1024 || result.port > 65535 ||
+      result.redirectUri !== `http://127.0.0.1:${result.port}/auth/callback`) {
+      throw new Error("原生 OAuth 回调监听地址无效");
+    }
+    return result;
   }
 
   getInvocationLog(): ReadonlyArray<{

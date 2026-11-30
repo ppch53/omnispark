@@ -1,4 +1,5 @@
 import {
+  AuthTokenResponseSchema,
   SafeHttpUrlSchema,
   type AuthTokenResponse,
   type Platform,
@@ -50,6 +51,7 @@ export interface SecureCredentialBackend {
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
   clearPrefix(prefix: string): void;
+  flush?(): Promise<void>;
 }
 
 class EphemeralMemoryCredentialBackend implements SecureCredentialBackend {
@@ -92,6 +94,11 @@ export function resetSecureCredentialBackendForTests(): void {
 
 export function hasPersistentSecureStorage(): boolean {
   return activeSecureBackend.isPersistentOsKeychain;
+}
+
+/** Await durable native writes before OAuth handoff, session publication or shutdown. */
+export async function flushSecureCredentialWrites(): Promise<void> {
+  await activeSecureBackend.flush?.();
 }
 
 function safeGetNonSecretStorage(): Storage | null {
@@ -417,7 +424,7 @@ export const sessionStorageVault = {
     const raw = activeSecureBackend.getItem(NATIVE_TOKENS_SLOT);
     if (!raw) return null;
     try {
-      return JSON.parse(raw) as AuthTokenResponse;
+      return AuthTokenResponseSchema.parse(JSON.parse(raw));
     } catch {
       return null;
     }

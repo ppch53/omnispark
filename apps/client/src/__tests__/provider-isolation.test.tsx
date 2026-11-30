@@ -296,7 +296,7 @@ describe("SharedProviderView isolation, Direct Credential Secure Storage, Origin
       expect(unlistedEvents[0].code).toBe("upstream_bad_request");
     }
 
-    // Authorized Web direct origin (`https://api.openai.com`) succeeds cleanly with manual redirect & omit credentials!
+    // Authorized Web direct origin (`https://api.openai.com`) succeeds cleanly with error redirect & omit credentials!
     const okStream = new ReadableStream<Uint8Array>({
       start(controller) {
         const enc = new TextEncoder();
@@ -325,7 +325,7 @@ describe("SharedProviderView isolation, Direct Credential Secure Storage, Origin
       okEvents.push(ev);
     }
     expect(fetchSpy).toHaveBeenCalledTimes(1);
-    expect(fetchSpy.mock.calls[0]![1]?.redirect).toBe("manual");
+    expect(fetchSpy.mock.calls[0]![1]?.redirect).toBe("error");
     expect(fetchSpy.mock.calls[0]![1]?.credentials).toBe("omit");
     expect(okEvents.some((e) => e.type === "delta" && e.text === "Hello Direct")).toBe(
       true,
@@ -333,9 +333,9 @@ describe("SharedProviderView isolation, Direct Credential Secure Storage, Origin
     expect(okEvents.some((e) => e.type === "done")).toBe(true);
   });
 
-  it("enforces redirect: 'manual' and rejects 302 redirects so x-goog-api-key / x-api-key / Authorization never forward cross-origin", async () => {
+  it("enforces redirect: 'error' and rejects 302 redirects so x-goog-api-key / x-api-key / Authorization never forward cross-origin", async () => {
     const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
-      expect(init?.redirect).toBe("manual");
+      expect(init?.redirect).toBe("error");
       expect(init?.credentials).toBe("omit");
       return new Response(null, {
         status: 302,

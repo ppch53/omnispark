@@ -49,6 +49,7 @@ import {
   type AttachmentPresignRequest,
   type AttachmentPresignResponse,
   type AttachmentReadUrlResponse,
+  type AuthTokenResponse,
   type CreateInviteRequest,
   type CreateMemberAccessKeyRequest,
   type DeviceCodeDecisionRequest,
@@ -81,7 +82,7 @@ import {
   type WsTicketResponse,
 } from "@omnispark/shared";
 import { z } from "zod";
-import { sessionStorageVault } from "../lib/local-vault.js";
+import { flushSecureCredentialWrites, sessionStorageVault } from "../lib/local-vault.js";
 import { parseNormalizedSseStream, streamDirectUpstream } from "./sse.js";
 import { nativeBridge } from "./tauri-bridge.js";
 import {
@@ -96,6 +97,14 @@ import {
 const CSRF_COOKIE_NAME = "os_csrf";
 const CSRF_HEADER = "X-CSRF-Token";
 const EmptyResponseSchema = z.unknown();
+
+function mainWindowRefreshRequired(): OmniSparkHttpError {
+  return new OmniSparkHttpError(401, {
+    code: "main_window_refresh_required",
+    message: "登录凭据已过期，请回到主窗口刷新登录后重试",
+    retryable: false,
+  });
+}
 
 /**
  * Reads a non-HttpOnly cookie (such as `os_csrf`) from `document.cookie` for
@@ -276,6 +285,7 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
         if (reqGen !== this.authGeneration || reqSignal.aborted) {
           throw createStaleSessionError();
         }
+        if (nativeBridge.isReadOnlyCredentialWindow()) throw mainWindowRefreshRequired();
         sessionStorageVault.purgeAllSessionData();
       }
       if (reqGen !== this.authGeneration || reqSignal.aborted) {
@@ -287,6 +297,9 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     }
 
     if (!resp.ok) {
+      if (resp.status === 401 && nativeBridge.isReadOnlyCredentialWindow()) {
+        throw mainWindowRefreshRequired();
+      }
       let parsedError = {
         code: `http_${resp.status}`,
         message: `Request failed with HTTP ${resp.status}`,
@@ -358,6 +371,9 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
         expiresAt: data.expiresAt,
       };
     } catch (err) {
+      if (err instanceof OmniSparkHttpError && err.code === "main_window_refresh_required") {
+        throw err;
+      }
       if (
         err instanceof OmniSparkHttpError &&
         (err.status === 401 ||
@@ -395,6 +411,7 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       if (this.authGeneration !== myGen) {
         throw createStaleSessionError();
       }
+      await this.prepareNativeCredentialWrite(myGen);
       const tokens = await this.requestJson(
         "POST",
         "/api/auth/app/exchange",
@@ -407,6 +424,8 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
         throw createStaleSessionError();
       }
       sessionStorageVault.setNativeTokens(tokens);
+      await flushSecureCredentialWrites();
+      if (this.authGeneration !== myGen) throw createStaleSessionError();
       return {
         mode: "native_bearer",
         user: tokens.user,
@@ -425,6 +444,7 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       if (this.authGeneration !== myGen) {
         throw createStaleSessionError();
       }
+      await this.prepareNativeCredentialWrite(myGen);
       const res = await this.requestJson(
         "POST",
         "/api/auth/key/login",
@@ -438,6 +458,8 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       }
       if ("accessToken" in res) {
         sessionStorageVault.setNativeTokens(res);
+        await flushSecureCredentialWrites();
+        if (this.authGeneration !== myGen) throw createStaleSessionError();
         return {
           mode: "native_bearer",
           user: res.user,
@@ -456,6 +478,12 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     });
   }
 
+  private async prepareNativeCredentialWrite(expectedGen: number): Promise<void> {
+    if (nativeBridge.isReadOnlyCredentialWindow()) throw mainWindowRefreshRequired();
+    await nativeBridge.initializeSecureCredentialStorage();
+    if (this.authGeneration !== expectedGen) throw createStaleSessionError();
+  }
+
   async refreshSession(expectedGen?: number): Promise<SessionEstablishResult> {
     const targetGen = expectedGen ?? this.authGeneration;
     if (targetGen !== this.authGeneration) {
@@ -472,6 +500,29 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       try {
         if (targetGen !== this.authGeneration || targetSignal.aborted) {
           throw createStaleSessionError();
+        }
+        if (nativeBridge.isReadOnlyCredentialWindow()) {
+          // Only main consumes refresh tokens. A secondary WebView re-reads the
+          // shared OS vault and retries at most once, including for SSE calls.
+          await nativeBridge.reloadSecureCredentials(nativeTokensSnapshot ? {
+            userId: nativeTokensSnapshot.user.id,
+            deviceId: nativeTokensSnapshot.deviceId,
+          } : undefined);
+          if (targetGen !== this.authGeneration || targetSignal.aborted) {
+            throw createStaleSessionError();
+          }
+          const latest = sessionStorageVault.getNativeTokens();
+          if (!latest || (nativeTokensSnapshot && (
+            latest.user.id !== nativeTokensSnapshot.user.id ||
+            latest.deviceId !== nativeTokensSnapshot.deviceId
+          ))) throw mainWindowRefreshRequired();
+          return {
+            mode: "native_bearer" as const,
+            user: latest.user,
+            deviceId: latest.deviceId,
+            expiresAt: latest.expiresAt,
+            tokens: latest,
+          };
         }
         if (nativeTokensSnapshot?.refreshToken || nativeBridge.isNativeTauri()) {
           if (!nativeTokensSnapshot?.refreshToken) {
@@ -492,6 +543,10 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
             throw createStaleSessionError();
           }
           sessionStorageVault.setNativeTokens(rotated);
+          await flushSecureCredentialWrites();
+          if (targetGen !== this.authGeneration || targetSignal.aborted) {
+            throw createStaleSessionError();
+          }
           return {
             mode: "native_bearer" as const,
             user: rotated.user,
@@ -579,16 +634,21 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     sessionStorageVault.purgeAllSessionData();
 
     await this.enqueueAuthTransition(async () => {
-      if (capturedNativeTokens?.accessToken) {
-        await this.logoutNativeSession(capturedNativeTokens);
-        return;
+      try {
+        if (capturedNativeTokens?.accessToken) {
+          await this.logoutNativeSession(capturedNativeTokens);
+          return;
+        }
+        if (nativeBridge.isReadOnlyCredentialWindow()) throw mainWindowRefreshRequired();
+        await this.logoutWebCookieSession();
+      } finally {
+        await flushSecureCredentialWrites();
       }
-      await this.logoutWebCookieSession();
     });
   }
 
   private async logoutNativeSession(
-    tokens: { accessToken: string; refreshToken: string },
+    tokens: AuthTokenResponse,
   ): Promise<void> {
     const postNativeLogout = (accessToken: string) =>
       fetch(this.resolveUrl("/api/auth/logout"), {
@@ -610,6 +670,21 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     }
 
     if (resp.status === 401 && tokens.refreshToken) {
+      if (nativeBridge.isReadOnlyCredentialWindow()) {
+        await nativeBridge.reloadSecureCredentials({ userId: tokens.user.id, deviceId: tokens.deviceId });
+        const latest = sessionStorageVault.getNativeTokens();
+        // Forget only this view's cache again; never clear main's OS vault.
+        sessionStorageVault.purgeAllSessionData();
+        if (!latest || latest.deviceId !== tokens.deviceId || latest.user.id !== tokens.user.id) {
+          throw mainWindowRefreshRequired();
+        }
+        const retry = await postNativeLogout(latest.accessToken);
+        if (retry.ok) return;
+        if (retry.status === 401) throw mainWindowRefreshRequired();
+        const error = await this.parseHttpError(retry);
+        if (error.code === "account_disabled") return;
+        throw error;
+      }
       const refreshResp = await fetch(this.resolveUrl("/api/auth/refresh"), {
         method: "POST",
         headers: {
@@ -794,7 +869,10 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       reqGen,
     );
     if (res.status === "approved" && reqGen === this.authGeneration) {
+      await this.prepareNativeCredentialWrite(reqGen);
       sessionStorageVault.setNativeTokens(res.auth);
+      await flushSecureCredentialWrites();
+      if (reqGen !== this.authGeneration) throw createStaleSessionError();
     }
     return res;
   }
@@ -928,7 +1006,7 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
             yield { type: "done", finishReason: "aborted" };
             return;
           }
-          sessionStorageVault.purgeAllSessionData();
+          if (!nativeBridge.isReadOnlyCredentialWindow()) sessionStorageVault.purgeAllSessionData();
         }
         if (reqGen !== this.authGeneration || combined.signal.aborted) {
           yield { type: "done", finishReason: "aborted" };
@@ -944,6 +1022,10 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       }
 
       if (!resp.ok || !resp.body) {
+        if (resp.status === 401 && nativeBridge.isReadOnlyCredentialWindow()) {
+          yield { type: "error", code: "upstream_auth", message: mainWindowRefreshRequired().message, retryable: false };
+          return;
+        }
         let msg = `流式请求失败 (HTTP ${resp.status})`;
         let retryable = resp.status === 429 || resp.status >= 500;
         try {

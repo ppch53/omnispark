@@ -28,6 +28,7 @@ import {
   resolveAllowedAttachmentFile,
 } from "../lib/attachments.js";
 import {
+  flushSecureCredentialWrites,
   generatePkcePair,
   isAuthorizedWebDirectOrigin,
   legAOAuthVault,
@@ -163,6 +164,7 @@ let intentUnlisten: (() => void) | null = null;
 let macPermUnlisten: (() => void) | null = null;
 let currentAdapter: OmniSparkBackendAdapter = backendAdapter;
 let sessionGeneration = 0;
+let oauthAttempt = 0;
 
 const DEFAULT_CAPABILITIES: PlatformCapabilities = {
   platform: "web",
@@ -257,6 +259,23 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       macPermissions,
     });
 
+    // Restore PKCE and Bearer tokens before consuming callbacks or requesting /me.
+    try {
+      await nativeBridge.initializeSecureCredentialStorage();
+    } catch {
+      if (sessionGeneration !== bootGen) return;
+      set({
+        user: null, deviceId: null, providers: [], selectedProviderId: null,
+        selectedModelId: null, activeConversationId: null, composerQuote: null,
+        composerAttachments: [], streamingAbort: null, streamingConversationId: null,
+        wsStatus: "disconnected", sync: createInitialSyncSnapshot(),
+        authLoading: false, booted: true,
+      });
+      get().showToast("error", "无法读取系统安全存储，请在主窗口重试");
+      return;
+    }
+    if (sessionGeneration !== bootGen) return;
+
     // Subscribe to unified native intent queue (`native://intent-queued`)
     intentUnlisten?.();
     const consumeIntents = async () => {
@@ -291,6 +310,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           }
           const oauthGen = sessionGeneration;
           try {
+            await flushSecureCredentialWrites();
+            if (sessionGeneration !== oauthGen) continue;
             const res = await currentAdapter.exchangeAppOAuth({
               code: intent.payload.code,
               codeVerifier: matchedLegA.codeVerifier,
@@ -343,7 +364,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           booted: true,
         });
       }
-    } catch {
+    } catch (error) {
       if (sessionGeneration !== bootGen) return;
       set({
         user: null,
@@ -357,6 +378,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         authLoading: false,
         booted: true,
       });
+      if (nativeBridge.isReadOnlyCredentialWindow()) {
+        get().showToast("error", error instanceof Error ? error.message : "请回到主窗口刷新登录后重试");
+      }
     }
 
     // Auto-seed sample payload when opened directly via ?view=process_text_sheet in browser preview
@@ -504,30 +528,51 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       return;
     }
 
-    const { codeVerifier, codeChallenge, state } = await generatePkcePair();
-    const appCallbackMode =
-      capabilities.platform === "android"
-        ? "app_link"
-        : capabilities.platform === "ios"
-          ? "custom_scheme"
-          : "custom_scheme";
-    legAOAuthVault.save({
-      provider,
-      state,
-      codeVerifier,
-      platform: capabilities.platform,
-      appCallbackMode,
-    });
-    const url = currentAdapter.buildOAuthStartUrl(provider, {
-      platform: capabilities.platform,
-      redirect: "app",
-      codeChallenge,
-      codeChallengeMethod: "S256",
-      state,
-      appCallbackMode,
-      ...(cleanInvite ? { inviteCode: cleanInvite } : {}),
-    });
-    window.open(url, "_blank", "noopener,noreferrer");
+    const loginGen = sessionGeneration;
+    const attempt = ++oauthAttempt;
+    const isCurrent = () => sessionGeneration === loginGen && oauthAttempt === attempt;
+    const native = nativeBridge.isNativeTauri();
+    let saved = false;
+    try {
+      if (native && !nativeBridge.isMainWindow()) throw new Error("请在主窗口发起原生登录");
+      await nativeBridge.initializeSecureCredentialStorage();
+      const { codeVerifier, codeChallenge, state } = await generatePkcePair();
+      if (!isCurrent()) return;
+      let appCallbackMode: "app_link" | "loopback" | "custom_scheme" =
+        capabilities.platform === "android" ? "app_link" : "custom_scheme";
+      let loopbackPort: number | undefined;
+      if (native && capabilities.platform === "macos") {
+        try {
+          const loopback = await nativeBridge.startOAuthLoopback();
+          loopbackPort = loopback.port;
+          appCallbackMode = "loopback";
+        } catch {
+          appCallbackMode = "custom_scheme";
+        }
+      }
+      if (!isCurrent()) return;
+      legAOAuthVault.save({ provider, state, codeVerifier, platform: capabilities.platform, appCallbackMode });
+      saved = true;
+      // The system browser may return after this WebView is destroyed.
+      await flushSecureCredentialWrites();
+      if (!isCurrent()) return;
+      const url = currentAdapter.buildOAuthStartUrl(provider, {
+        platform: capabilities.platform, redirect: "app", codeChallenge,
+        codeChallengeMethod: "S256", state, appCallbackMode,
+        ...(loopbackPort !== undefined ? { loopbackPort } : {}),
+        ...(cleanInvite ? { inviteCode: cleanInvite } : {}),
+      });
+      if (native) await nativeBridge.openOAuthUrl(url);
+      else window.open(url, "_blank", "noopener,noreferrer");
+    } catch {
+      if (!isCurrent()) return;
+      if (saved) {
+        legAOAuthVault.clear();
+        try { await flushSecureCredentialWrites(); } catch { /* Report one safe error below. */ }
+      }
+      if (isCurrent()) get().showToast("error", nativeBridge.isReadOnlyCredentialWindow()
+        ? "请在主窗口发起原生登录" : "无法启动 OAuth 登录，请重试");
+    }
   },
 
   async loginWithAccessKey(accessKey, deviceName) {
@@ -576,7 +621,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     }
     if (sessionGeneration === logoutGen) {
       sessionStorageVault.purgeAllSessionData();
-      if (serverLogoutFailed) {
+      try {
+        await flushSecureCredentialWrites();
+      } catch {
+        serverLogoutFailed = true;
+      }
+      if (serverLogoutFailed && sessionGeneration === logoutGen) {
         get().showToast(
           "error",
           "已清空本机会话缓存，但未能确认服务端退出；请检查网络或在其他设备中手动吊销该会话",
@@ -1589,6 +1639,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     } else {
       localDirectKeyVault.removeKey(myUserId, saved.id);
     }
+    await flushSecureCredentialWrites();
+    if (!isSessionCurrent(myGen, myUserId)) return;
     await get().refreshProviders();
   },
 
@@ -1596,10 +1648,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     const myGen = sessionGeneration;
     const myUserId = get().user?.id;
     await currentAdapter.deleteProvider(providerId);
-    if (myUserId) {
-      localDirectKeyVault.removeKey(myUserId, providerId);
-    }
-    if (myUserId && isSessionCurrent(myGen, myUserId)) {
+    if (!myUserId || !isSessionCurrent(myGen, myUserId)) return;
+    localDirectKeyVault.removeKey(myUserId, providerId);
+    await flushSecureCredentialWrites();
+    if (isSessionCurrent(myGen, myUserId)) {
       await get().refreshProviders();
     }
   },
