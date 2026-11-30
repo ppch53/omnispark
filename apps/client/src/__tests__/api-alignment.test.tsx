@@ -15,6 +15,8 @@ import {
   MockBackendAdapter,
   OmniSparkHttpError,
   RealBackendAdapter,
+  backendAdapter,
+  isMockModeEnabled,
 } from "../services/index.js";
 import { useAppStore } from "../store/app-store.js";
 
@@ -508,5 +510,216 @@ describe("Frontend ↔ Backend API alignment (apps/server/API.md §8)", () => {
     }));
     render(<AuthScreen />);
     expect(screen.getByRole("tab", { name: "6位配对码" })).toBeInTheDocument();
+  });
+
+  it("defaults to RealBackendAdapter when VITE_USE_MOCK is unset so production artifacts never enter Mock workspace (GPT Item #1)", () => {
+    expect(isMockModeEnabled({ PROD: true })).toBe(false);
+    expect(isMockModeEnabled({ PROD: false })).toBe(false);
+    expect(isMockModeEnabled({ VITE_USE_MOCK: "", PROD: true })).toBe(false);
+    expect(isMockModeEnabled({ VITE_USE_MOCK: "false", PROD: true })).toBe(false);
+    expect(isMockModeEnabled({ VITE_USE_MOCK: "0", PROD: false })).toBe(false);
+    expect(isMockModeEnabled({ VITE_USE_MOCK: "true", PROD: false })).toBe(true);
+    expect(isMockModeEnabled({ VITE_USE_MOCK: "1", PROD: false })).toBe(true);
+    expect(backendAdapter.isMock).toBe(false);
+  });
+
+  it("constructs Web logout headers inside authTransitionTail so overlapping refresh rotation pairs live os_csrf and preserves subsequent Session B login (GPT Item #2)", async () => {
+    const adapter = new RealBackendAdapter("https://omnispark.example");
+    setCsrfCookie("csrf-a-1");
+    sessionStorageVault.setWebSession({
+      user: SAMPLE_USER,
+      deviceId: "dev-a-web",
+      expiresAt: Date.now() + 900_000,
+    });
+
+    let resolveRefresh!: (resp: Response) => void;
+    const refreshDeferred = new Promise<Response>((res) => {
+      resolveRefresh = res;
+    });
+    const wireLog: Array<{ url: string; csrf: string | undefined }> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        wireLog.push({ url, csrf: headers["X-CSRF-Token"] });
+
+        if (url.endsWith("/api/auth/web/refresh")) {
+          return refreshDeferred;
+        }
+        if (url.endsWith("/api/auth/logout")) {
+          // Backend enforces strict match against live os_csrf cookie ("csrf-a-2")
+          const currentCookie = document.cookie
+            .split(";")
+            .map((p) => p.trim())
+            .find((p) => p.startsWith("os_csrf="))
+            ?.slice("os_csrf=".length);
+          if (headers["X-CSRF-Token"] !== currentCookie) {
+            return new Response(
+              JSON.stringify({ error: { code: "csrf_failed", message: "CSRF mismatch" } }),
+              { status: 403 },
+            );
+          }
+          clearCsrfCookie();
+          return new Response(null, { status: 204 });
+        }
+        if (url.endsWith("/api/auth/key/login")) {
+          setCsrfCookie("csrf-b-1");
+          return new Response(
+            JSON.stringify({
+              user: SAMPLE_MEMBER,
+              deviceId: "dev-b-web",
+              expiresAt: Date.now() + 900_000,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+
+    // 1. Session A starts /api/auth/web/refresh with csrf-a-1
+    const refreshTaskA = adapter.refreshSession();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(wireLog).toEqual([
+      { url: "https://omnispark.example/api/auth/web/refresh", csrf: "csrf-a-1" },
+    ]);
+
+    // 2. While refresh is still on the wire, Session A calls logout() AND Session B immediately starts login!
+    const logoutTaskA = adapter.logout();
+    const loginTaskB = adapter.loginWithAccessKey({
+      accessKey: "osk_synth_session_b_key_1234567890",
+      deviceName: "Session B Browser",
+      platform: "web",
+    });
+
+    // Neither logout nor login has raced ahead of the overlapping refresh
+    await Promise.resolve();
+    expect(wireLog).toHaveLength(1);
+
+    // 3. Overlapping refresh finishes on wire and browser applies rotated Set-Cookie: os_csrf=csrf-a-2
+    setCsrfCookie("csrf-a-2");
+    resolveRefresh(
+      new Response(
+        JSON.stringify({
+          user: SAMPLE_USER,
+          deviceId: "dev-a-web",
+          expiresAt: Date.now() + 900_000,
+        }),
+        { status: 200 },
+      ),
+    );
+
+    await expect(refreshTaskA).rejects.toMatchObject({ code: "session_superseded" });
+    await expect(logoutTaskA).resolves.toBeUndefined();
+    const sessionB = await loginTaskB;
+
+    // Logout MUST have read LIVE csrf-a-2 (not stale csrf-a-1) and settled strictly before Session B login!
+    expect(wireLog).toEqual([
+      { url: "https://omnispark.example/api/auth/web/refresh", csrf: "csrf-a-1" },
+      { url: "https://omnispark.example/api/auth/logout", csrf: "csrf-a-2" },
+      { url: "https://omnispark.example/api/auth/key/login", csrf: undefined },
+    ]);
+    expect(sessionB.user.id).toBe(SAMPLE_MEMBER.id);
+    expect(sessionStorageVault.getWebSession()?.user.id).toBe(SAMPLE_MEMBER.id);
+  });
+
+  it("recovers from mid-flight 403 csrf_failed rotation during Web logout and rejects when server logout cannot be confirmed while keeping subsequent Session B intact (GPT Item #2)", async () => {
+    const adapter = new RealBackendAdapter("https://omnispark.example");
+    setCsrfCookie("csrf-rot-1");
+
+    const seenLogoutCsrf: Array<string | undefined> = [];
+    let attempt = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        if (url.endsWith("/api/auth/logout")) {
+          attempt += 1;
+          seenLogoutCsrf.push(headers["X-CSRF-Token"]);
+          if (attempt === 1) {
+            // Simulate concurrent tab/late response rotating os_csrf right during logout RTT
+            setCsrfCookie("csrf-rot-2");
+            return new Response(
+              JSON.stringify({ error: { code: "csrf_failed", message: "CSRF rotated" } }),
+              { status: 403 },
+            );
+          }
+          if (attempt === 2 && headers["X-CSRF-Token"] === "csrf-rot-2") {
+            return new Response(null, { status: 204 });
+          }
+          // Subcase 2: persistent 403 csrf_failed with no rotation -> MUST reject!
+          if (attempt === 3) {
+            return new Response(
+              JSON.stringify({ error: { code: "csrf_failed", message: "Invalid CSRF" } }),
+              { status: 403 },
+            );
+          }
+          // Subcase 3: 401 -> refresh ok -> retry logout returns 500 -> MUST reject!
+          if (attempt === 4) {
+            return new Response(
+              JSON.stringify({ error: { code: "unauthorized", message: "Expired" } }),
+              { status: 401 },
+            );
+          }
+          return new Response(
+            JSON.stringify({ error: { code: "internal", message: "Server down" } }),
+            { status: 500 },
+          );
+        }
+        if (url.endsWith("/api/auth/web/refresh")) {
+          setCsrfCookie("csrf-rot-4");
+          return new Response(
+            JSON.stringify({
+              user: SAMPLE_USER,
+              deviceId: "dev-a-web",
+              expiresAt: Date.now() + 900_000,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/api/auth/key/login")) {
+          return new Response(
+            JSON.stringify({
+              user: SAMPLE_MEMBER,
+              deviceId: "dev-b-web",
+              expiresAt: Date.now() + 900_000,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+
+    // 1. Mid-flight 403 csrf_failed with cookie rotation -> retries with csrf-rot-2 and confirms 204
+    await expect(adapter.logout()).resolves.toBeUndefined();
+    expect(seenLogoutCsrf.slice(0, 2)).toEqual(["csrf-rot-1", "csrf-rot-2"]);
+
+    // 2. Persistent 403 csrf_failed with unchanged cookie -> rejects instead of silently succeeding
+    setCsrfCookie("csrf-rot-3");
+    await expect(adapter.logout()).rejects.toMatchObject({
+      status: 403,
+      code: "csrf_failed",
+    });
+
+    // 3. Retry after 401 refresh returns 500 -> rejects AND queued subsequent Session B login still succeeds intact!
+    const failedLogout = adapter.logout();
+    const loginB = adapter.loginWithAccessKey({
+      accessKey: "osk_synth_session_b_key_9876543210",
+      deviceName: "Session B After Failed Logout",
+      platform: "web",
+    });
+    await expect(failedLogout).rejects.toMatchObject({
+      status: 500,
+      code: "internal",
+    });
+    const sessionB = await loginB;
+    expect(sessionB.user.id).toBe(SAMPLE_MEMBER.id);
+    expect(sessionStorageVault.getWebSession()?.user.id).toBe(SAMPLE_MEMBER.id);
   });
 });

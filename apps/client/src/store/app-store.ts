@@ -567,13 +567,21 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       sync: createInitialSyncSnapshot(),
     });
 
+    let serverLogoutFailed = false;
     try {
       await currentAdapter.logout();
     } catch {
-      // Ensure local wipe always succeeds even offline
+      // Ensure local wipe always succeeds even offline, but surface unconfirmed server logout
+      serverLogoutFailed = true;
     }
     if (sessionGeneration === logoutGen) {
       sessionStorageVault.purgeAllSessionData();
+      if (serverLogoutFailed) {
+        get().showToast(
+          "error",
+          "已清空本机会话缓存，但未能确认服务端退出；请检查网络或在其他设备中手动吊销该会话",
+        );
+      }
     }
   },
 

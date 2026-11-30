@@ -531,70 +531,213 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     return promise;
   }
 
+  private async parseHttpError(resp: Response): Promise<OmniSparkHttpError> {
+    let parsedError: z.infer<typeof ApiErrorSchema>["error"] = {
+      code: `http_${resp.status}`,
+      message: `Request failed with HTTP ${resp.status}`,
+      retryable: resp.status === 429 || resp.status >= 500,
+    };
+    try {
+      const rawErr: unknown = await resp.json();
+      const checked = ApiErrorSchema.safeParse(rawErr);
+      if (checked.success) {
+        parsedError = checked.data.error;
+      }
+    } catch {
+      // Ignore non-JSON fallback bodies
+    }
+    const retryAfterHeader = resp.headers.get("Retry-After");
+    if (retryAfterHeader && parsedError.retryAfterSec === undefined) {
+      const sec = Number(retryAfterHeader);
+      if (!Number.isNaN(sec) && sec >= 0) {
+        parsedError = { ...parsedError, retryAfterSec: Math.ceil(sec) };
+      }
+    }
+    return new OmniSparkHttpError(resp.status, parsedError);
+  }
+
   /**
-   * Immediately snapshots outgoing logout auth headers, advances session generation (aborting old requests),
-   * and wipes local session storage synchronously BEFORE queuing `/api/auth/logout` on the serialized
-   * auth transition queue — guarantees a slow logout can NEVER clobber a newly logged-in session or
-   * reorder Web Cookie `Set-Cookie` headers!
+   * Synchronously invalidates local session generation and wipes local secrets BEFORE queuing
+   * `/api/auth/logout` on the serialized `authTransitionTail`, so a subsequent login can NEVER
+   * race with outgoing logout cookies and local state is never re-wiped afterward.
    *
-   * Per `apps/server/API.md` §2: Web `POST /api/auth/logout` requires a live `os_at` cookie —
-   * if it returns 401, refreshes via `POST /api/auth/web/refresh` (with `X-CSRF-Token`) and retries
-   * logout with the rotated `os_csrf` token before any subsequent queued login can execute.
+   * Per `apps/server/API.md` §2 and GPT rev 5 Item #2:
+   * - Web Cookie logout reads the LIVE `os_csrf` cookie *inside* `authTransitionTail` (after any
+   *   overlapping `/api/auth/web/refresh` has settled and updated cookies) so `X-CSRF-Token` always
+   *   pairs with the browser's current cookie jar.
+   * - Handles mid-flight `403 csrf_failed` (retries when `os_csrf` rotated) and `401` (refreshes
+   *   via `/api/auth/web/refresh` and retries `/api/auth/logout` with the rotated `os_csrf`).
+   * - Confirms the server logout result: resolves only when server revocation is confirmed (2xx,
+   *   `account_disabled`, or unrefreshable/reused 401 session), and rejects otherwise instead of
+   *   silently succeeding while leaving a server session alive.
    */
   async logout(): Promise<void> {
-    const capturedUseOmit = Boolean(sessionStorageVault.getNativeTokens());
-    const capturedHeaders: Record<string, string> = {
-      Accept: "application/json",
-      ...this.buildAuthHeaders("POST"),
-    };
+    const capturedNativeTokens = sessionStorageVault.getNativeTokens();
 
     // Synchronously invalidate prior session & wipe local secrets BEFORE any subsequent login can run
     this.advanceSessionGeneration();
     sessionStorageVault.purgeAllSessionData();
 
     await this.enqueueAuthTransition(async () => {
-      try {
-        const resp = await fetch(this.resolveUrl("/api/auth/logout"), {
-          method: "POST",
-          headers: capturedHeaders,
-          credentials: capturedUseOmit ? "omit" : "include",
-        });
-        if (!capturedUseOmit && resp.status === 401) {
-          const refreshCsrf =
-            readBrowserCookie(CSRF_COOKIE_NAME) ?? capturedHeaders[CSRF_HEADER];
-          const refreshHeaders: Record<string, string> = {
-            Accept: "application/json",
-            "Content-Type": "application/json",
-          };
-          if (refreshCsrf) {
-            refreshHeaders[CSRF_HEADER] = refreshCsrf;
-          }
-          const refreshResp = await fetch(this.resolveUrl("/api/auth/web/refresh"), {
-            method: "POST",
-            headers: refreshHeaders,
-            credentials: "include",
-            body: "{}",
-          });
-          if (refreshResp.ok) {
-            const rotatedCsrf =
-              readBrowserCookie(CSRF_COOKIE_NAME) ?? refreshCsrf;
-            const retryHeaders: Record<string, string> = {
-              Accept: "application/json",
-            };
-            if (rotatedCsrf) {
-              retryHeaders[CSRF_HEADER] = rotatedCsrf;
-            }
-            await fetch(this.resolveUrl("/api/auth/logout"), {
-              method: "POST",
-              headers: retryHeaders,
-              credentials: "include",
-            });
+      if (capturedNativeTokens?.accessToken) {
+        await this.logoutNativeSession(capturedNativeTokens);
+        return;
+      }
+      await this.logoutWebCookieSession();
+    });
+  }
+
+  private async logoutNativeSession(
+    tokens: { accessToken: string; refreshToken: string },
+  ): Promise<void> {
+    const postNativeLogout = (accessToken: string) =>
+      fetch(this.resolveUrl("/api/auth/logout"), {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${accessToken}`,
+        },
+        credentials: "omit",
+      });
+
+    const resp = await postNativeLogout(tokens.accessToken);
+    if (resp.ok) return;
+
+    if (resp.status === 403) {
+      const err = await this.parseHttpError(resp);
+      if (err.code === "account_disabled") return;
+      throw err;
+    }
+
+    if (resp.status === 401 && tokens.refreshToken) {
+      const refreshResp = await fetch(this.resolveUrl("/api/auth/refresh"), {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+        },
+        credentials: "omit",
+        body: JSON.stringify({ refreshToken: tokens.refreshToken }),
+      });
+      if (refreshResp.status === 401) {
+        return;
+      }
+      if (refreshResp.status === 403) {
+        const refreshErr = await this.parseHttpError(refreshResp);
+        if (refreshErr.code === "account_disabled") return;
+        throw refreshErr;
+      }
+      if (!refreshResp.ok) {
+        throw await this.parseHttpError(refreshResp);
+      }
+      const rotated = AuthTokenResponseSchema.parse(await refreshResp.json());
+      const retryResp = await postNativeLogout(rotated.accessToken);
+      if (retryResp.ok) return;
+      if (retryResp.status === 403) {
+        const retryErr = await this.parseHttpError(retryResp);
+        if (retryErr.code === "account_disabled") return;
+        throw retryErr;
+      }
+      throw await this.parseHttpError(retryResp);
+    }
+
+    throw await this.parseHttpError(resp);
+  }
+
+  private async logoutWebCookieSession(): Promise<void> {
+    const postWebLogout = async (): Promise<{ resp: Response; sentCsrf: string | null }> => {
+      const sentCsrf = readBrowserCookie(CSRF_COOKIE_NAME);
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+      };
+      if (sentCsrf) {
+        headers[CSRF_HEADER] = sentCsrf;
+      }
+      const resp = await fetch(this.resolveUrl("/api/auth/logout"), {
+        method: "POST",
+        headers,
+        credentials: "include",
+      });
+      return { resp, sentCsrf };
+    };
+
+    const postWebRefresh = async (): Promise<{ resp: Response; sentCsrf: string | null }> => {
+      const sentCsrf = readBrowserCookie(CSRF_COOKIE_NAME);
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      };
+      if (sentCsrf) {
+        headers[CSRF_HEADER] = sentCsrf;
+      }
+      const resp = await fetch(this.resolveUrl("/api/auth/web/refresh"), {
+        method: "POST",
+        headers,
+        credentials: "include",
+        body: "{}",
+      });
+      return { resp, sentCsrf };
+    };
+
+    let csrfRetriesRemaining = 2;
+    let refreshRetriesRemaining = 2;
+
+    while (true) {
+      const { resp, sentCsrf } = await postWebLogout();
+      if (resp.ok) {
+        return;
+      }
+
+      if (resp.status === 403) {
+        const err = await this.parseHttpError(resp);
+        if (err.code === "account_disabled") {
+          return;
+        }
+        if (err.code === "csrf_failed" && csrfRetriesRemaining > 0) {
+          const freshCsrf = readBrowserCookie(CSRF_COOKIE_NAME);
+          if (freshCsrf && freshCsrf !== sentCsrf) {
+            csrfRetriesRemaining -= 1;
+            continue;
           }
         }
-      } catch {
-        // Local wipe already succeeded synchronously
+        throw err;
       }
-    });
+
+      if (resp.status === 401) {
+        if (refreshRetriesRemaining <= 0) {
+          throw await this.parseHttpError(resp);
+        }
+        refreshRetriesRemaining -= 1;
+
+        const { resp: refreshResp, sentCsrf: refreshSentCsrf } = await postWebRefresh();
+        if (refreshResp.ok) {
+          // Server rotated os_at, os_rt, and os_csrf -> retry logout with live os_csrf and verify result
+          continue;
+        }
+        if (refreshResp.status === 401) {
+          // No valid refresh session (or refresh_token_reused already revoked family & cleared cookies)
+          return;
+        }
+        if (refreshResp.status === 403) {
+          const refreshErr = await this.parseHttpError(refreshResp);
+          if (refreshErr.code === "account_disabled") {
+            return;
+          }
+          if (refreshErr.code === "csrf_failed" && csrfRetriesRemaining > 0) {
+            const freshCsrf = readBrowserCookie(CSRF_COOKIE_NAME);
+            if (freshCsrf && freshCsrf !== refreshSentCsrf) {
+              // Concurrent refresh rotated cookies mid-flight -> retry logout directly with fresh cookie jar
+              csrfRetriesRemaining -= 1;
+              continue;
+            }
+          }
+          throw refreshErr;
+        }
+        throw await this.parseHttpError(refreshResp);
+      }
+
+      throw await this.parseHttpError(resp);
+    }
   }
 
   async listDevices(): Promise<DeviceSessionView[]> {

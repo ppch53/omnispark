@@ -4,15 +4,21 @@ import type { OmniSparkBackendAdapter } from "./types.js";
 
 /**
  * Dual-mode data layer selector (`VITE_USE_MOCK=true|false`):
- * - Defaults to `true` (interactive Mock mode) during M1 standalone frontend verification unless `VITE_USE_MOCK === 'false'`.
- * - Setting `VITE_USE_MOCK=false` switches seamlessly with zero UI changes to `RealBackendAdapter` for M2 integration!
+ * - Fail-safe default is `false` (`RealBackendAdapter`) so production/deployment builds NEVER
+ *   accidentally boot into the Mock demo workspace.
+ * - Standalone frontend demos explicitly opt in with `VITE_USE_MOCK=true` (or `1`).
  */
-export function isMockModeEnabled(): boolean {
-  const raw = import.meta.env.VITE_USE_MOCK as string | undefined;
-  if (raw === undefined || raw === "") {
+export function isMockModeEnabled(
+  env: { VITE_USE_MOCK?: string; PROD?: boolean } = import.meta.env as {
+    VITE_USE_MOCK?: string;
+    PROD?: boolean;
+  },
+): boolean {
+  const raw = env.VITE_USE_MOCK?.trim().toLowerCase();
+  if (raw === "true" || raw === "1") {
     return true;
   }
-  return raw.toLowerCase() !== "false" && raw !== "0";
+  return false;
 }
 
 export const mockBackendInstance = new MockBackendAdapter();
