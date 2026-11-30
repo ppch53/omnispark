@@ -95,8 +95,11 @@ describe("PR7 P1-3 refresh/storage failure recovery", () => {
       if (cmd === "secure_store_set") throw Error("keychain unavailable");
       return impl(cmd, args);
     });
-    vi.stubGlobal("fetch", vi.fn(async (url: unknown) => String(url).endsWith("/refresh") ? Response.json(nativeTokens("rotated")) : unauthorized()));
-    await expect(f.adapter.listProviders()).rejects.toThrow(/安全存储/);
+    vi.stubGlobal("fetch", vi.fn(async (url: unknown, init?: RequestInit) => String(url).endsWith("/refresh")
+      ? Response.json(nativeTokens("rotated"))
+      : new Headers(init?.headers).get("Authorization") === "Bearer access-rotated" ? Response.json({ providers: [] }) : unauthorized()));
+    await expect(f.adapter.listProviders()).resolves.toEqual({ providers: [] });
+    expect(sessionStorageVault.getPendingNativeTokenWriteRetryAt()).not.toBeNull();
     expect(sessionStorageVault.getNativeTokens()?.refreshToken).toBe("refresh-token-rotated");
     expect(f.entries["direct_key:native-user:provider"]).toBe(directKey);
     expect(f.invoke.mock.calls.some(([cmd]) => cmd.includes("remove") || cmd.includes("clear"))).toBe(false);

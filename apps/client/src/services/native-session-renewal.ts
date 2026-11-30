@@ -1,4 +1,4 @@
-import { flushSecureCredentialWrites, sessionStorageVault } from "../lib/local-vault.js";
+import { sessionStorageVault } from "../lib/local-vault.js";
 import { isTerminalRefreshError } from "./session-errors.js";
 import { nativeBridge } from "./tauri-bridge.js";
 import type { OmniSparkBackendAdapter } from "./types.js";
@@ -15,7 +15,6 @@ export function startNativeSessionRenewal(
   let disposed = false;
   let refreshing = false;
   let retryAt = 0;
-  let pendingTokenWrite = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const schedule = (delay: number) => {
@@ -26,6 +25,7 @@ export function startNativeSessionRenewal(
     disposed = true;
     clearTimeout(timer);
     clearInterval(wakeCheck);
+    unlistenTokenWrites();
     document.removeEventListener("visibilitychange", onVisibility);
     window.removeEventListener("focus", onResume);
     window.removeEventListener("pageshow", onResume);
@@ -44,19 +44,18 @@ export function startNativeSessionRenewal(
       return;
     }
     const now = Date.now();
-    const due = pendingTokenWrite ? retryAt : Math.max(tokens.expiresAt - NATIVE_RENEWAL_MARGIN_MS, retryAt);
+    const pendingWriteAt = sessionStorageVault.getPendingNativeTokenWriteRetryAt();
+    const due = pendingWriteAt ?? Math.max(tokens.expiresAt - NATIVE_RENEWAL_MARGIN_MS, retryAt);
     if (due > now) {
       schedule(due - now);
       return;
     }
     refreshing = true;
     try {
-      if (pendingTokenWrite) {
+      if (pendingWriteAt !== null) {
         // Rotation already consumed the old refresh token. Persist the current
         // in-memory pair before making another request that could rotate it.
-        await flushSecureCredentialWrites(() => sessionStorageVault.setNativeTokens(tokens));
-        const latest = sessionStorageVault.getNativeTokens();
-        pendingTokenWrite = latest !== null && latest.refreshToken !== tokens.refreshToken;
+        await sessionStorageVault.retryPendingNativeTokenWrite();
       } else {
         await adapter.refreshSession();
       }
@@ -69,18 +68,13 @@ export function startNativeSessionRenewal(
         return;
       }
       // A sleeping/offline device or unavailable Keychain must not erase credentials.
-      const latest = sessionStorageVault.getNativeTokens();
-      if (latest && latest.user.id === tokens.user.id && latest.deviceId === tokens.deviceId &&
-        (latest.refreshToken !== tokens.refreshToken || latest.accessToken !== tokens.accessToken)) {
-        pendingTokenWrite = true;
-      }
       retryAt = Date.now() + RETRY_MS;
     } finally {
       refreshing = false;
     }
     if (!disposed && options.isCurrent()) {
       const latest = sessionStorageVault.getNativeTokens();
-      const nextDue = pendingTokenWrite ? retryAt : Math.max(retryAt, (latest?.expiresAt ?? Date.now()) - NATIVE_RENEWAL_MARGIN_MS);
+      const nextDue = sessionStorageVault.getPendingNativeTokenWriteRetryAt() ?? Math.max(retryAt, (latest?.expiresAt ?? Date.now()) - NATIVE_RENEWAL_MARGIN_MS);
       schedule(Math.max(RETRY_MS, nextDue - Date.now()));
     }
   };
@@ -90,6 +84,8 @@ export function startNativeSessionRenewal(
   };
   // Catch wall-clock jumps and system wake even when WebView visibility stays unchanged.
   const wakeCheck = setInterval(onResume, 60_000);
+  // Also catch rotations initiated by ordinary HTTP/SSE requests or boot.
+  const unlistenTokenWrites = sessionStorageVault.onNativeTokenWriteChange(onResume);
   document.addEventListener("visibilitychange", onVisibility);
   window.addEventListener("focus", onResume);
   window.addEventListener("pageshow", onResume);

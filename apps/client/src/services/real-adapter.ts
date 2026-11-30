@@ -541,7 +541,16 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
           if (targetGen !== this.authGeneration || targetSignal.aborted) {
             throw createStaleSessionError();
           }
-          await flushSecureCredentialWrites(() => sessionStorageVault.setNativeTokens(rotated));
+          try {
+            await flushSecureCredentialWrites(() => sessionStorageVault.setNativeTokens(rotated));
+          } catch (error) {
+            if (targetGen !== this.authGeneration || targetSignal.aborted) throw createStaleSessionError();
+            const latest = sessionStorageVault.getNativeTokens();
+            // The OS backend records a failed durable write. The validated
+            // rotated pair is still usable in memory, including during boot.
+            if (sessionStorageVault.getPendingNativeTokenWriteRetryAt() === null ||
+              latest?.refreshToken !== rotated.refreshToken || latest.accessToken !== rotated.accessToken) throw error;
+          }
           if (targetGen !== this.authGeneration || targetSignal.aborted) {
             throw createStaleSessionError();
           }

@@ -53,6 +53,7 @@ import {
   type SyncStateSnapshot,
 } from "../services/index.js";
 import { startNativeSessionRenewal } from "../services/native-session-renewal.js";
+import { selectionSessionErrorMessage } from "../services/session-errors.js";
 
 export interface UploadingAttachmentChip {
   tempId: string;
@@ -177,6 +178,9 @@ let oauthAttempt = 0;
 let stopNativeRenewal: (() => void) | null = null;
 let selectionSessionUnlisten: (() => void) | null = null;
 let selectionSessionRefresh: Promise<void> | null = null;
+let selectionDataRefresh: { generation: number; startedAt: number; promise: Promise<void> | null } | null = null;
+let providerRefreshSequence = 0;
+const SELECTION_DATA_REFRESH_MS = 30_000;
 
 const DEFAULT_CAPABILITIES: PlatformCapabilities = {
   platform: "web",
@@ -192,6 +196,23 @@ const DEFAULT_CAPABILITIES: PlatformCapabilities = {
 export const useAppStore = create<AppStoreState>((set, get) => {
   const isSessionCurrent = (expectedGen: number, expectedUserId: string): boolean =>
     expectedGen === sessionGeneration && get().user?.id === expectedUserId;
+
+  const refreshSelectionDataInBackground = () => {
+    const generation = sessionGeneration;
+    const userId = get().user?.id;
+    const engine = activeSyncEngine;
+    if (!userId || !engine || engine.isDisposed() || !get().providersReady) return;
+    if (selectionDataRefresh?.generation === generation &&
+      (selectionDataRefresh.promise || Date.now() - selectionDataRefresh.startedAt < SELECTION_DATA_REFRESH_MS)) return;
+    const refresh = { generation, startedAt: Date.now(), promise: null as Promise<void> | null };
+    selectionDataRefresh = refresh;
+    // Toolbar/preset interaction never waits on these independent requests.
+    refresh.promise = Promise.allSettled([get().refreshProviders(), engine.pullDelta()]).then((results) => {
+      if (!isSessionCurrent(generation, userId) || engine.isDisposed()) return;
+      const failed = results.find((result) => result.status === "rejected");
+      if (failed?.status === "rejected") get().showToast("error", selectionSessionErrorMessage(failed.reason));
+    }).finally(() => { refresh.promise = null; });
+  };
 
   // Forget a view without revoking main's device or erasing user keys/offline work.
   const clearSessionView = () => {
@@ -322,8 +343,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     if (nativeBridge.isReadOnlyCredentialWindow() && !currentAdapter.isMock) {
       selectionSessionUnlisten = nativeBridge.onMacSelectionToolbarShow(() => {
-        void get().refreshSelectionSession().catch((error: unknown) => {
-          get().showToast("error", error instanceof Error ? error.message : "请回到主窗口刷新登录状态");
+        void get().refreshSelectionSession().then(refreshSelectionDataInBackground).catch((error: unknown) => {
+          get().showToast("error", selectionSessionErrorMessage(error));
         });
       });
     }
@@ -439,7 +460,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         booted: true,
       });
       if (nativeBridge.isReadOnlyCredentialWindow()) {
-        get().showToast("error", error instanceof Error ? error.message : "请回到主窗口刷新登录后重试");
+        get().showToast("error", selectionSessionErrorMessage(error));
       }
     }
 
@@ -527,6 +548,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     if (nativeBridge.isReadOnlyCredentialWindow()) {
       // A secondary view has its own in-memory engine and uses HTTP only.
       await engine.pullDelta();
+      if (isSessionCurrent(myGen, user.id) && !engine.isDisposed()) {
+        selectionDataRefresh = { generation: myGen, startedAt: Date.now(), promise: null };
+      }
       return;
     }
     if (nativeBridge.isNativeTauri() && !currentAdapter.isMock) {
@@ -1438,14 +1462,14 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         await get().refreshSelectionSession();
       }
     } catch (error) {
-      get().showToast("error", error instanceof Error ? error.message : "请回到主窗口刷新登录状态");
+      get().showToast("error", selectionSessionErrorMessage(error));
       return null;
     }
     if (isCurrent && !isCurrent()) return null;
     if (get().user?.id !== beforeUser || get().deviceId !== beforeDevice) existingConversationId = null;
     const myEngine = activeSyncEngine;
-    const state = get();
-    const { user, providers } = state;
+    let state = get();
+    const { user } = state;
     if (!user || !myEngine || myEngine.isDisposed()) {
       get().showToast("error", "请先在主窗口登录后使用划词");
       return null;
@@ -1463,6 +1487,25 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     const myGen = sessionGeneration;
     const myUserId = user.id;
 
+    const requestedProviderId = preset.providerId ?? state.sync.preferences?.defaultSelectionProviderId ?? state.selectedProviderId;
+    if (nativeBridge.isReadOnlyCredentialWindow() &&
+      (state.providers.length === 0 || (requestedProviderId && !state.providers.some((item) => item.id === requestedProviderId)))) {
+      try {
+        await get().refreshProviders();
+      } catch (error) {
+        if (isSessionCurrent(myGen, myUserId) && (!isCurrent || isCurrent())) get().showToast("error", selectionSessionErrorMessage(error));
+        return null;
+      }
+      if (!isSessionCurrent(myGen, myUserId) || myEngine.isDisposed() || (isCurrent && !isCurrent())) return null;
+      state = get();
+      const latestPreset = (state.sync.preferences?.selectionPresets ?? DEFAULT_SELECTION_PRESETS).find((item) => item.id === preset.id);
+      if (!latestPreset) {
+        get().showToast("info", "划词预设已变更，请重新选择");
+        return null;
+      }
+      preset = latestPreset;
+    }
+    const providers = state.providers;
     state.streamingAbort?.abort();
 
     const prefs = state.sync.preferences;
@@ -1719,9 +1762,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     const myGen = sessionGeneration;
     const myUserId = get().user?.id;
     if (!myUserId) return;
+    const requestSequence = ++providerRefreshSequence;
 
     const res = await currentAdapter.listProviders();
-    if (!isSessionCurrent(myGen, myUserId)) return;
+    if (!isSessionCurrent(myGen, myUserId) || requestSequence !== providerRefreshSequence) return;
 
     const prefs = get().sync.preferences;
     set((prev) => {

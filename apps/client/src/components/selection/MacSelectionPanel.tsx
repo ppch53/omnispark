@@ -15,6 +15,7 @@ import {
 import React, { useEffect, useRef, useState } from "react";
 import { nativeBridge } from "../../services/index.js";
 import { useAppStore } from "../../store/app-store.js";
+import { selectionSessionErrorMessage } from "../../services/session-errors.js";
 import { SafeMarkdown } from "../markdown/SafeMarkdown.js";
 
 export const MacSelectionPanel: React.FC = () => {
@@ -107,7 +108,7 @@ export const MacSelectionPanel: React.FC = () => {
     try {
       await refreshSelectionSession();
     } catch (error) {
-      useAppStore.getState().showToast("error", error instanceof Error ? error.message : "请回到主窗口刷新登录状态");
+      useAppStore.getState().showToast("error", selectionSessionErrorMessage(error));
       return;
     }
     if (selectionVersion.current !== version) return;

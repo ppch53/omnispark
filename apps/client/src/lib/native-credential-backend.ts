@@ -1,5 +1,7 @@
 import type { CredentialWriteOperation, SecureCredentialBackend } from "./local-vault.js";
 
+const FAILED_WRITE_RETRY_MS = 30_000;
+
 export const NATIVE_CREDENTIAL_LIMITS = {
   maxKeyLength: 256,
   maxValueBytes: 64 * 1024,
@@ -32,6 +34,9 @@ export class NativeCredentialBackend implements SecureCredentialBackend {
   private writeTail: Promise<void> = Promise.resolve();
   private latestWrite: Promise<void> = Promise.resolve();
   private writeScopes: Promise<void>[][] = [];
+  private writeVersions = new Map<string, number>();
+  private pendingWrites = new Map<string, number>();
+  private pendingWriteListeners = new Set<(key: string) => void>();
 
   constructor(
     private readonly transport: NativeCredentialTransport,
@@ -73,6 +78,12 @@ export class NativeCredentialBackend implements SecureCredentialBackend {
           next.set(key, value);
         }
         if (revision === this.revision) {
+          // A failed durable write must not replace fresh memory credentials
+          // with the consumed token still present in the OS vault.
+          for (const key of this.pendingWrites.keys()) {
+            const value = this.cache.get(key);
+            if (value !== undefined) next.set(key, value);
+          }
           if (acceptSnapshot && !acceptSnapshot(next)) throw new Error();
           this.cache = next;
         }
@@ -99,14 +110,26 @@ export class NativeCredentialBackend implements SecureCredentialBackend {
       throw new Error("系统安全存储已达到条目上限");
     }
     this.revision += 1;
+    const version = this.revision;
+    this.writeVersions.set(key, version);
     this.cache.set(key, value);
-    this.enqueue("secure_store_set", { key, value });
+    this.clearPendingWrite(key);
+    const write = this.enqueue("secure_store_set", { key, value });
+    void write.then(() => {
+      if (this.writeVersions.get(key) === version) this.clearPendingWrite(key);
+    }, () => {
+      if (this.writeVersions.get(key) !== version) return;
+      this.pendingWrites.set(key, Date.now() + FAILED_WRITE_RETRY_MS);
+      this.notifyPendingWrite(key);
+    });
   }
 
   removeItem(key: string): void {
     validateKey(key);
     this.revision += 1;
+    this.writeVersions.delete(key);
     this.cache.delete(key);
+    this.clearPendingWrite(key);
     // A selection webview may forget its own cache on logout/revocation, but
     // must never remove the main window's persisted credentials.
     if (this.writable) this.enqueue("secure_store_remove", { key });
@@ -115,13 +138,45 @@ export class NativeCredentialBackend implements SecureCredentialBackend {
   clearPrefix(prefix: string): void {
     validateKey(prefix);
     this.revision += 1;
+    for (const key of this.writeVersions.keys()) {
+      if (key.startsWith(prefix)) this.writeVersions.delete(key);
+    }
     for (const key of this.cache.keys()) {
       if (key.startsWith(prefix)) this.cache.delete(key);
+    }
+    for (const key of this.pendingWrites.keys()) {
+      if (key.startsWith(prefix)) this.clearPendingWrite(key);
     }
     if (this.writable) this.enqueue("secure_store_clear_prefix", { prefix });
   }
 
-  private enqueue(command: string, payload: Record<string, string>): void {
+  getPendingWriteRetryAt(key: string): number | null {
+    return this.pendingWrites.get(key) ?? null;
+  }
+
+  retryPendingWrite(key: string): Promise<void> {
+    const retryAt = this.pendingWrites.get(key);
+    const value = this.cache.get(key);
+    if (!this.writable || retryAt === undefined || retryAt > Date.now() || value === undefined) return Promise.resolve();
+    return this.captureWrites(() => this.setItem(key, value)).completion;
+  }
+
+  subscribePendingWrites(listener: (key: string) => void): () => void {
+    this.pendingWriteListeners.add(listener);
+    return () => { this.pendingWriteListeners.delete(listener); };
+  }
+
+  private clearPendingWrite(key: string): void {
+    if (this.pendingWrites.delete(key)) this.notifyPendingWrite(key);
+  }
+
+  private notifyPendingWrite(key: string): void {
+    for (const listener of this.pendingWriteListeners) {
+      try { listener(key); } catch { /* An observer cannot change the write result. */ }
+    }
+  }
+
+  private enqueue(command: string, payload: Record<string, string>): Promise<void> {
     const write = this.writeTail.then(async () => {
       try {
         await this.transport.invoke(command, { payload });
@@ -133,6 +188,7 @@ export class NativeCredentialBackend implements SecureCredentialBackend {
     for (const scope of this.writeScopes) scope.push(write);
     // Failed operations cannot poison later operations in the serialized queue.
     this.writeTail = write.catch(() => undefined);
+    return write;
   }
 
   captureWrites<T>(operation: () => T): CredentialWriteOperation<T> {
