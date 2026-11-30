@@ -159,6 +159,8 @@ Response (`SyncPullResponse`): `{ mode, syncEpoch, snapshotCursor, nextCursor, m
 |---|---|---|
 | POST | `/api/search` | `WebSearchRequestSchema` → `WebSearchResponse`; `502 search_unavailable` when no engine responds |
 
+The whole request is capped by an 8 s deadline computed at request entry: each engine attempt gets at most `min(5 s, remaining)` and each page fetch at most `min(5 s, remaining)`, in-flight connections are aborted when the deadline expires, and `502 search_unavailable` is returned if no engine answered in time. `unresponsiveEngines` lists SearXNG upstream engines that failed (CAPTCHA/timeout) whenever SearXNG answered — including zero-result responses and responses where auto mode fell back to Tavily/Bocha.
+
 ### Attachments
 
 | Method | Path | Auth | Body → Success |

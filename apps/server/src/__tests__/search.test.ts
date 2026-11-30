@@ -60,7 +60,7 @@ describe("search", () => {
     const h = createTestHarness({
       env: SEARX_ENV,
       fixedFetchHandler: (url) => {
-        if (url.startsWith("http://searxng.internal")) return { status: 200, json: searxResults([]) };
+        if (url.startsWith("http://searxng.internal")) return { status: 200, json: searxResults([], [["duckduckgo", "CAPTCHA"]]) };
         if (url.includes("tavily")) {
           return {
             status: 200,
@@ -75,10 +75,37 @@ describe("search", () => {
       body: { query: "q", fetchTopPages: 0 },
       token: login.accessToken,
     });
-    const body = jb<{ engine: string; fallbackFrom: string | null; citations: unknown[] }>()(await res.json());
+    const body = jb<{ engine: string; fallbackFrom: string | null; citations: unknown[]; unresponsiveEngines: string[] }>()(await res.json());
     expect(body.engine).toBe("tavily");
     expect(body.fallbackFrom).toBe("searxng");
     expect(body.citations).toHaveLength(1);
+    expect(body.unresponsiveEngines).toEqual(["duckduckgo"]);
+  });
+
+  it("mode searxng with zero results keeps unresponsiveEngines diagnostics", async () => {
+    const h = createTestHarness({
+      env: SEARX_ENV,
+      fixedFetchHandler: (url) => {
+        if (url.startsWith("http://searxng.internal")) {
+          return {
+            status: 200,
+            json: searxResults([], [["duckduckgo", "CAPTCHA"], ["startpage", "timeout"]]),
+          };
+        }
+        return { status: 500, json: {} };
+      },
+    });
+    const login = await h.loginNative();
+    const res = await h.request("POST", "/api/search", {
+      body: { query: "q", fetchTopPages: 0, mode: "searxng" },
+      token: login.accessToken,
+    });
+    expect(res.status).toBe(200);
+    const body = jb<{ engine: string; citations: unknown[]; contextMarkdown: string; unresponsiveEngines: string[] }>()(await res.json());
+    expect(body.engine).toBe("searxng");
+    expect(body.citations).toEqual([]);
+    expect(body.contextMarkdown).toBe("");
+    expect(body.unresponsiveEngines).toEqual(["duckduckgo", "startpage"]);
   });
 
   it("all engines failing → 502 search_unavailable; all empty-but-ok → 200 zero citations", async () => {

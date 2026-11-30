@@ -1,4 +1,4 @@
-import type { AppDeps } from "../deps.js";
+import type { AppDeps, SearchLimits } from "../deps.js";
 import { htmlToText, sanitizeForContext } from "./html-text.js";
 
 export interface FetchedPage {
@@ -25,8 +25,19 @@ function resolveRedirect(location: string, base: string): string | null {
   }
 }
 
-export function searchLimits(deps: AppDeps): { pageTimeoutMs: number; phaseBudgetMs: number } {
-  return deps.limits.search ?? { pageTimeoutMs: 5_000, phaseBudgetMs: 8_000 };
+export const SEARCH_LIMIT_DEFAULTS: SearchLimits = {
+  requestBudgetMs: 8_000,
+  engineTimeoutMs: 5_000,
+  pageTimeoutMs: 5_000,
+};
+
+export function searchLimits(deps: AppDeps): SearchLimits {
+  return { ...SEARCH_LIMIT_DEFAULTS, ...deps.limits.search };
+}
+
+export interface SearchBudget {
+  signal: AbortSignal;
+  deadlineAt: number;
 }
 
 /**
@@ -37,14 +48,14 @@ export function searchLimits(deps: AppDeps): { pageTimeoutMs: number; phaseBudge
 export async function fetchPage(
   deps: AppDeps,
   url: string,
-  phase: { signal: AbortSignal; deadlineAt: number },
+  budget: SearchBudget,
   userId?: string,
 ): Promise<FetchedPage | null> {
-  const pageDeadline = Math.min(Date.now() + searchLimits(deps).pageTimeoutMs, phase.deadlineAt);
+  const pageDeadline = Math.min(Date.now() + searchLimits(deps).pageTimeoutMs, budget.deadlineAt);
   const controller = new AbortController();
   const onPhaseAbort = () => controller.abort();
-  if (phase.signal.aborted) controller.abort();
-  else phase.signal.addEventListener("abort", onPhaseAbort, { once: true });
+  if (budget.signal.aborted) controller.abort();
+  else budget.signal.addEventListener("abort", onPhaseAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), Math.max(1, pageDeadline - Date.now()));
   timer.unref?.();
   let current = url;
@@ -102,7 +113,7 @@ export async function fetchPage(
     return null;
   } finally {
     clearTimeout(timer);
-    phase.signal.removeEventListener("abort", onPhaseAbort);
+    budget.signal.removeEventListener("abort", onPhaseAbort);
     controller.abort();
   }
 }

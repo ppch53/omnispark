@@ -113,7 +113,8 @@ export function createTestHarness(overrides: {
   objectStore?: import("../deps.js").AppDeps["objectStore"];
   sseLimits?: Partial<import("../deps.js").AppDeps["limits"]["sse"]>;
   ssePingMs?: number;
-  searchLimits?: { pageTimeoutMs: number; phaseBudgetMs: number };
+  searchLimits?: Partial<import("../deps.js").SearchLimits>;
+  fixedFetch?: typeof fetch;
 } = {}): TestHarness {
   const clock = new FakeClock();
   const db = openDatabase(":memory:");
@@ -122,9 +123,10 @@ export function createTestHarness(overrides: {
   const logLines: string[] = [];
   const logger = createLogger("debug", (l) => logLines.push(l));
   bootstrapAdmin(db, clock, config);
-  const { stub: fixedFetch, state: fixedFetchState } = createFixedFetchStub(
+  const { stub: fixedFetchStub, state: fixedFetchState } = createFixedFetchStub(
     overrides.fixedFetchHandler,
   );
+  const fixedFetch = overrides.fixedFetch ?? fixedFetchStub;
   const deps: AppDeps = {
     config,
     db,

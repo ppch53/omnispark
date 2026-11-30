@@ -1,5 +1,6 @@
 import type { AppDeps } from "../deps.js";
 import { SafeHttpUrlSchema } from "@omnispark/shared";
+import { searchLimits, type SearchBudget } from "./fetch.js";
 
 export interface RawResult {
   url: string;
@@ -19,11 +20,15 @@ async function fetchJson(
   deps: AppDeps,
   url: string,
   init: { method: "GET" | "POST"; headers?: Record<string, string>; body?: string },
-  timeoutMs = 5000,
+  budget: SearchBudget,
 ): Promise<unknown> {
+  const timeoutMs = Math.min(searchLimits(deps).engineTimeoutMs, budget.deadlineAt - Date.now());
+  if (timeoutMs <= 0 || budget.signal.aborted) throw new Error("search budget exhausted");
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
+  const onBudgetAbort = () => controller.abort();
+  budget.signal.addEventListener("abort", onBudgetAbort, { once: true });
   try {
     const res = await deps.fixedFetch(url, {
       method: init.method,
@@ -35,6 +40,8 @@ async function fetchJson(
     return await res.json();
   } finally {
     clearTimeout(timer);
+    budget.signal.removeEventListener("abort", onBudgetAbort);
+    controller.abort();
   }
 }
 
@@ -42,6 +49,7 @@ export async function searchSearxng(
   deps: AppDeps,
   query: string,
   opts: { maxResults: number; language: string; timeRange: string | null },
+  budget: SearchBudget,
 ): Promise<EngineOutcome> {
   const base = deps.config.searxngInternalUrl;
   if (!base) return { ok: false, results: [], unresponsiveEngines: [] };
@@ -49,7 +57,7 @@ export async function searchSearxng(
     const params = new URLSearchParams({ q: query, format: "json", safesearch: "1" });
     if (opts.language !== "auto") params.set("language", opts.language);
     if (opts.timeRange) params.set("time_range", opts.timeRange);
-    const json = (await fetchJson(deps, `${base}/search?${params.toString()}`, { method: "GET", headers: UA })) as {
+    const json = (await fetchJson(deps, `${base}/search?${params.toString()}`, { method: "GET", headers: UA }, budget)) as {
       results?: { url?: string; title?: string; content?: string }[];
       unresponsive_engines?: [string, string][];
     };
@@ -70,6 +78,7 @@ export async function searchTavily(
   deps: AppDeps,
   query: string,
   opts: { maxResults: number; timeRange: string | null },
+  budget: SearchBudget,
 ): Promise<EngineOutcome> {
   const key = deps.config.tavilyApiKey;
   if (!key) return { ok: false, results: [], unresponsiveEngines: [] };
@@ -83,7 +92,7 @@ export async function searchTavily(
         search_depth: "basic",
         ...(opts.timeRange ? { time_range: opts.timeRange } : {}),
       }),
-    })) as { results?: { url?: string; title?: string; content?: string }[] };
+    }, budget)) as { results?: { url?: string; title?: string; content?: string }[] };
     return {
       ok: true,
       results: (json.results ?? [])
@@ -100,6 +109,7 @@ export async function searchBocha(
   deps: AppDeps,
   query: string,
   opts: { maxResults: number; timeRange: string | null },
+  budget: SearchBudget,
 ): Promise<EngineOutcome> {
   const key = deps.config.bochaApiKey;
   if (!key) return { ok: false, results: [], unresponsiveEngines: [] };
@@ -116,7 +126,7 @@ export async function searchBocha(
         summary: true,
         ...(freshness ? { freshness } : {}),
       }),
-    })) as { data?: { webPages?: { value?: { url?: string; name?: string; snippet?: string; summary?: string }[] } } };
+    }, budget)) as { data?: { webPages?: { value?: { url?: string; name?: string; snippet?: string; summary?: string }[] } } };
     return {
       ok: true,
       results: (json.data?.webPages?.value ?? [])
