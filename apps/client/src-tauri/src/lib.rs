@@ -109,7 +109,7 @@ pub fn run() {
     #[cfg(target_os = "android")]
     let builder = crate::android::register(builder);
 
-    builder
+    let app = builder
         .invoke_handler(tauri::generate_handler![
             commands::get_platform_capabilities,
             commands::get_launch_context,
@@ -180,16 +180,20 @@ pub fn run() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building omnispark")
-        .run(|app, event| {
-            #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = event {
-                if let Some(main) = app.get_webview_window(windows::MAIN) {
-                    let _ = main.show();
-                    let _ = main.set_focus();
-                }
+        .expect("error while building omnispark");
+    // tao declares the AppDelegate class inside build(); UIApplicationMain only
+    // starts in run() — the hook must be installed in between
+    #[cfg(target_os = "ios")]
+    ios::install_scene_url_hook();
+    app.run(|app, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = event {
+            if let Some(main) = app.get_webview_window(windows::MAIN) {
+                let _ = main.show();
+                let _ = main.set_focus();
             }
-            let _ = app;
-            let _ = event;
-        });
+        }
+        let _ = app;
+        let _ = event;
+    });
 }

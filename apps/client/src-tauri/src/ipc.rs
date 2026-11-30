@@ -296,6 +296,16 @@ pub enum LaunchMode {
     SelectionPanel,
 }
 
+impl LaunchMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LaunchMode::Main => "main",
+            LaunchMode::ProcessTextSheet => "process_text_sheet",
+            LaunchMode::SelectionPanel => "selection_panel",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchContext {

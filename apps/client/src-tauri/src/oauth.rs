@@ -125,6 +125,7 @@ pub fn handle_callback_url(raw: &str, public_host: Option<&str>) -> bool {
     match parse_callback_url(raw, public_host) {
         Some(event) => {
             let id = oauth_intent_id(&event);
+            log::info!("oauth callback accepted ({id})");
             intents::global().push(NativeIntent::OAuthCallback {
                 id,
                 received_at: intents::now_millis(),

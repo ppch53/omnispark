@@ -65,7 +65,7 @@ pub fn host_os_version() -> String {
     }
     #[cfg(target_os = "ios")]
     {
-        return format!("iOS {}", crate::ios::os_version_string());
+        format!("iOS {}", crate::ios::os_version_string())
     }
     #[cfg(target_os = "android")]
     {

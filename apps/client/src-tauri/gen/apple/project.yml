@@ -62,6 +62,12 @@ targets:
           - CFBundleTypeRole: Editor
             CFBundleURLName: io.qzz.ppch.omnispark
             CFBundleURLSchemes: [io.qzz.ppch.omnispark]
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default Configuration
+                UISceneDelegateClassName: TaoSceneDelegate
     entitlements:
       path: omnispark_iOS/omnispark_iOS.entitlements
     scheme:

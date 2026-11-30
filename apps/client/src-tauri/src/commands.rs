@@ -51,6 +51,11 @@ pub fn get_launch_context(window: WebviewWindow) -> CmdResult<LaunchContext> {
             launch::get()
         }
     };
+    log::info!(
+        "launch context: {} (window {})",
+        mode.as_str(),
+        window.label()
+    );
     Ok(LaunchContext { mode })
 }
 
@@ -61,9 +66,15 @@ pub fn take_pending_native_intents(window: WebviewWindow) -> CmdResult<TakePendi
         // main's intents
         return Ok(TakePendingIntentsResponse { intents: vec![] });
     }
-    Ok(TakePendingIntentsResponse {
-        intents: intents::global().drain(),
-    })
+    let drained = intents::global().drain();
+    // only main reaches this drain, so the spec condition (n > 0 or main)
+    // is always satisfied here — the line doubles as webview-boot evidence
+    log::info!(
+        "drained {} native intents for {}",
+        drained.len(),
+        window.label()
+    );
+    Ok(TakePendingIntentsResponse { intents: drained })
 }
 
 /* ======================== macOS selection ======================== */
@@ -351,7 +362,7 @@ pub fn open_oauth_url(
     #[cfg(target_os = "ios")]
     {
         let _ = &app;
-        return crate::ios::web_auth::open(&parsed.url);
+        crate::ios::web_auth::open(&parsed.url)
     }
     #[cfg(not(target_os = "ios"))]
     {
