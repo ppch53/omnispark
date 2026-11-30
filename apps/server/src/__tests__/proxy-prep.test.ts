@@ -536,4 +536,29 @@ describe("proxy pre-stream revocation coverage (item A)", () => {
       await s.close();
     }
   });
+
+  it("m) owner switches to direct+clears key in the dispatch window (member) → in-stream error model_not_allowed", async () => {
+    const s = await hookedSetup(okUpstream, ({ h }) => {
+      h.db
+        .prepare("UPDATE providers SET route_mode = 'direct', shared_with_members = 0, shared_model_ids_json = '[]', api_key_enc = NULL, api_key_hint = NULL WHERE id = 'prov-1'")
+        .run();
+    });
+    try {
+      const member = await s.h.createMember(null);
+      const mLogin = await s.h.loginKey("android", member.accessKey);
+      const mToken = jb<{ accessToken: string }>()(await mLogin.json()).accessToken;
+      const res = await s.h.request("POST", "/api/proxy/chat/completions", {
+        body: chatBody(s.providerId),
+        token: mToken,
+      });
+      expect(res.status).toBe(200);
+      const events = parseSseBody(await res.text()).map((e) => e.json) as { type: string; code?: string }[];
+      const terminal = events[events.length - 1]!;
+      expect(terminal.type).toBe("error");
+      expect(terminal.code).toBe("model_not_allowed");
+      expect(s.upstream.requests.length).toBe(0);
+    } finally {
+      await s.close();
+    }
+  });
 });

@@ -53,13 +53,13 @@ export interface ProxyTarget {
 /**
  * §5.3 — re-reads the row on every call. 404 not_found only for an unknown provider id;
  * members hitting an unshared/unusable provider get 403 model_not_allowed (contract §2.4);
- * direct-mode providers get 400 route_mode_direct.
+ * direct-mode → 400 route_mode_direct for the owner only (members always get 403 model_not_allowed).
  */
 export function resolveProxyTarget(deps: AppDeps, userId: string, providerId: string, modelId: string): ProxyTarget {
   const row = getProvider(deps.db, providerId);
   if (!row) throw new ApiException(404, "not_found");
-  if (row.route_mode === "direct") throw new ApiException(400, "route_mode_direct");
   if (row.owner_user_id === userId) {
+    if (row.route_mode === "direct") throw new ApiException(400, "route_mode_direct");
     const key = decryptKey(deps, row);
     if (!key) throw new ApiException(404, "not_found");
     const models = JSON.parse(row.models_json) as ModelOption[];
@@ -68,7 +68,7 @@ export function resolveProxyTarget(deps: AppDeps, userId: string, providerId: st
   }
   // non-owner: contract §2.4 — once sharing is off (or the owner/key/model is unusable)
   // the proxy answers 403 model_not_allowed; only an unknown provider id is a 404
-  if (row.shared_with_members !== 1) throw new ApiException(403, "model_not_allowed");
+  if (row.shared_with_members !== 1 || row.route_mode === "direct") throw new ApiException(403, "model_not_allowed");
   const owner = deps.db.prepare("SELECT disabled_at FROM users WHERE id = ?").get(row.owner_user_id) as
     | { disabled_at: number | null }
     | undefined;

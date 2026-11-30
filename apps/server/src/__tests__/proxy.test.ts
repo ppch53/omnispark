@@ -234,6 +234,85 @@ describe("proxy chat completions", () => {
     }
   });
 
+  it("owner switching to direct mode: member → 403 model_not_allowed, owner → 400 route_mode_direct", async () => {
+    const s = await setupProxy((req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(openaiSse("shared ok"));
+    });
+    try {
+      s.h.db.prepare("UPDATE providers SET shared_with_members = 1, shared_model_ids_json = ? WHERE id = ?").run(
+        JSON.stringify(["gpt-4o"]),
+        s.providerId,
+      );
+      const member = await s.h.createMember(null);
+      const mLogin = await s.h.loginKey("android", member.accessKey);
+      const mToken = jb<{ accessToken: string }>()(await mLogin.json()).accessToken;
+      const ok = await s.h.request("POST", "/api/proxy/chat/completions", {
+        body: chatBody(s.providerId),
+        token: mToken,
+      });
+      expect(ok.status).toBe(200);
+      expect(validEvents(await ok.text()).some((e) => e.type === "done")).toBe(true);
+      const countAfterShared = s.upstream.requests.length;
+      expect(countAfterShared).toBe(1);
+
+      const put = await s.h.request("PUT", `/api/providers/${s.providerId}`, {
+        body: {
+          name: "My OpenAI",
+          kind: "openai_compatible",
+          routeMode: "direct",
+          baseUrl: "http://api.upstream.test/v1",
+          models: [{ id: "gpt-4o", label: "GPT-4o" }],
+          sharedWithMembers: false,
+          sharedModelIds: [],
+        },
+        token: s.token,
+      });
+      expect(put.status).toBe(200);
+
+      const memberAfter = await s.h.request("POST", "/api/proxy/chat/completions", {
+        body: chatBody(s.providerId),
+        token: mToken,
+      });
+      expect(memberAfter.status).toBe(403);
+      expect(jb<{ error: { code: string } }>()(await memberAfter.json()).error.code).toBe("model_not_allowed");
+
+      const ownerAfter = await s.h.request("POST", "/api/proxy/chat/completions", {
+        body: chatBody(s.providerId),
+        token: s.token,
+      });
+      expect(ownerAfter.status).toBe(400);
+      expect(jb<{ error: { code: string } }>()(await ownerAfter.json()).error.code).toBe("route_mode_direct");
+      expect(s.upstream.requests.length).toBe(countAfterShared);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("inconsistent row defense: direct mode with sharing still on → member 403 model_not_allowed (not 400)", async () => {
+    const s = await setupProxy((req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(openaiSse("never"));
+    });
+    try {
+      s.h.db
+        .prepare("UPDATE providers SET shared_with_members = 1, shared_model_ids_json = ?, route_mode = 'direct' WHERE id = ?")
+        .run(JSON.stringify(["gpt-4o"]), s.providerId);
+      const member = await s.h.createMember(null);
+      const mLogin = await s.h.loginKey("android", member.accessKey);
+      const mToken = jb<{ accessToken: string }>()(await mLogin.json()).accessToken;
+      const res = await s.h.request("POST", "/api/proxy/chat/completions", {
+        body: chatBody(s.providerId),
+        token: mToken,
+      });
+      expect(res.status).toBe(403);
+      expect(jb<{ error: { code: string } }>()(await res.json()).error.code).toBe("model_not_allowed");
+      expect(s.upstream.requests.length).toBe(0);
+    } finally {
+      await s.close();
+    }
+  });
+
   it("inlines image attachments from object store into upstream request", async () => {
     const s = await setupProxy(
       (req, res) => {
@@ -474,11 +553,14 @@ describe("proxy chat completions", () => {
 
   it("concurrency slot exhaustion → 429 before streaming", async () => {
     const enders: (() => void)[] = [];
+    let resolveReady!: () => void;
+    const ready = new Promise<void>((r) => (resolveReady = r));
     const s = await setupProxy(
       (req, res) => {
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "hi" }, finish_reason: null }] })}\n\n`);
         enders.push(() => res.end("data: [DONE]\n\n"));
+        resolveReady();
       },
       { outboundOpts: { maxConcurrentPerUser: 1 } },
     );
@@ -487,10 +569,9 @@ describe("proxy chat completions", () => {
         body: chatBody(s.providerId),
         token: s.token,
       });
-      for (let i = 0; i < 200 && s.h.deps.streams.count() === 0; i++) {
-        await new Promise((r) => setTimeout(r, 5));
-      }
-      expect(s.h.deps.streams.count()).toBe(1);
+      // wait until the upstream handler has actually pushed its ender, otherwise a fast
+      // 429 for the second request can arrive before it and the first stream never ends
+      await ready;
       const second = await s.h.request("POST", "/api/proxy/chat/completions", {
         body: chatBody(s.providerId),
         token: s.token,
@@ -500,9 +581,11 @@ describe("proxy chat completions", () => {
         "too_many_concurrent_requests",
       );
       for (const end of enders) end();
+      enders.length = 0;
       const first = await firstPromise;
       await first.text();
     } finally {
+      for (const end of enders) end();
       await s.close();
     }
   }, 15000);

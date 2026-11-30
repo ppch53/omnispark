@@ -198,8 +198,8 @@ Pre-stream JSON error codes (all re-checked after attachment preparation, so rev
 |---|---|---|
 | 401 | `unauthorized` | device session revoked |
 | 403 | `account_disabled` | user disabled |
-| 403 | `model_not_allowed` | model not in the (shared) provider's allowlist, or (members) the provider is no longer shared / the owner is disabled — matching contract §2.4 |
-| 400 | `route_mode_direct` | direct-mode providers cannot use the server proxy |
+| 403 | `model_not_allowed` | model not in the (shared) provider's allowlist, or (members) the provider is no longer shared / the owner is disabled / the owner switched it to direct mode (which clears sharing) — matching contract §2.4 |
+| 400 | `route_mode_direct` | the caller's own direct-mode provider; members are decided by ownership and sharing first and get `403 model_not_allowed` |
 | 400 | `invalid_request` | bad body; non-image/foreign/not-ready attachment; client aborted during prep |
 | 400 | `ssrf_blocked` | provider base URL fails static egress rules |
 | 404 | `not_found` | unknown provider id only |
