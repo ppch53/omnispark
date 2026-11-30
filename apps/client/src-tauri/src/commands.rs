@@ -10,7 +10,7 @@ use crate::{intents, launch, oauth, NativeState};
 
 type CmdResult<T> = Result<T, NativeError>;
 
-fn require_label(window: &WebviewWindow, expected: &str) -> CmdResult<()> {
+fn require_label<R: tauri::Runtime>(window: &WebviewWindow<R>, expected: &str) -> CmdResult<()> {
     if window.label() != expected {
         return Err(NativeError::permission_denied(format!(
             "command is only available in the {expected} window"
@@ -19,7 +19,7 @@ fn require_label(window: &WebviewWindow, expected: &str) -> CmdResult<()> {
     Ok(())
 }
 
-fn state(app: &AppHandle) -> tauri::State<'_, NativeState> {
+fn state<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::State<'_, NativeState> {
     app.state::<NativeState>()
 }
 
@@ -227,28 +227,7 @@ pub fn promote_selection_to_main_window(
     payload: serde_json::Value,
 ) -> CmdResult<()> {
     let parsed: PromoteSelectionToMainWindowPayload = parse_payload(payload)?;
-    #[cfg(target_os = "macos")]
-    {
-        require_label(&window, windows::SELECTION)?;
-        crate::macos::panel::hide_with_reason(&app, SelectionHideReason::Command);
-        if let Some(main) = app.get_webview_window(windows::MAIN) {
-            let _ = main.unminimize();
-            let _ = main.show();
-            let _ = main.set_focus();
-        }
-        crate::macos::activate_app();
-    }
-    #[cfg(target_os = "android")]
-    {
-        let _ = &window;
-        launch::set(LaunchMode::Main);
-    }
-    #[cfg(target_os = "ios")]
-    {
-        let _ = window;
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = &app;
+    promote_platform(&app, &window)?;
     let id = format!("open-{}", uuid::Uuid::new_v4());
     intents::global().push(NativeIntent::OpenConversation {
         id,
@@ -259,6 +238,37 @@ pub fn promote_selection_to_main_window(
         },
     });
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn promote_platform(app: &AppHandle, window: &WebviewWindow) -> CmdResult<()> {
+    require_label(window, windows::SELECTION)?;
+    crate::macos::panel::hide_with_reason(app, SelectionHideReason::Command);
+    if let Some(main) = app.get_webview_window(windows::MAIN) {
+        let _ = main.unminimize();
+        let _ = main.show();
+        let _ = main.set_focus();
+    }
+    crate::macos::activate_app();
+    Ok(())
+}
+
+/// Android 续聊: the sheet runs inside the main webview, so the main window
+/// itself promotes. Kotlin completes the session without a replacement and
+/// detaches the activity from it, which flips the launch mode back to main.
+#[cfg(target_os = "android")]
+fn promote_platform(_app: &AppHandle, window: &WebviewWindow) -> CmdResult<()> {
+    require_label(window, windows::MAIN)?;
+    crate::android::promote_to_main()?;
+    launch::set(LaunchMode::Main);
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+fn promote_platform(_app: &AppHandle, _window: &WebviewWindow) -> CmdResult<()> {
+    Err(NativeError::unsupported_platform(
+        "promote_selection_to_main_window is only available on macOS and Android",
+    ))
 }
 
 #[tauri::command]
@@ -289,16 +299,18 @@ pub fn dismiss_android_sheet(
 /* ======================== Extras: secure store ======================== */
 
 #[tauri::command]
-pub fn secure_store_load(app: AppHandle) -> CmdResult<serde_json::Value> {
+pub fn secure_store_load<R: tauri::Runtime>(app: AppHandle<R>) -> CmdResult<serde_json::Value> {
     let entries = state(&app).vault.load()?;
     Ok(json!({ "entries": entries }))
 }
 
 #[tauri::command]
-pub fn secure_store_set(
-    app: AppHandle,
+pub fn secure_store_set<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
     payload: serde_json::Value,
 ) -> CmdResult<serde_json::Value> {
+    require_label(&window, windows::MAIN)?;
     #[derive(serde::Deserialize)]
     struct SetPayload {
         key: String,
@@ -312,10 +324,12 @@ pub fn secure_store_set(
 }
 
 #[tauri::command]
-pub fn secure_store_remove(
-    app: AppHandle,
+pub fn secure_store_remove<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
     payload: serde_json::Value,
 ) -> CmdResult<serde_json::Value> {
+    require_label(&window, windows::MAIN)?;
     #[derive(serde::Deserialize)]
     struct RemovePayload {
         key: String,
@@ -327,9 +341,9 @@ pub fn secure_store_remove(
 }
 
 #[tauri::command]
-pub fn secure_store_clear_prefix(
-    app: AppHandle,
-    window: WebviewWindow,
+pub fn secure_store_clear_prefix<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
     payload: serde_json::Value,
 ) -> CmdResult<serde_json::Value> {
     require_label(&window, windows::MAIN)?;
@@ -386,5 +400,181 @@ pub fn start_oauth_loopback(window: WebviewWindow) -> CmdResult<serde_json::Valu
         Err(NativeError::unsupported_platform(
             "start_oauth_loopback is only available on macOS",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Secure-store window isolation, exercised through the real IPC dispatch:
+    //! the guard layer (mock context, no ACL manifest) and, on macOS, the ACL
+    //! layer (real generated context with the capability files enforced).
+
+    use serde_json::json;
+    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+    use tauri::webview::InvokeRequest;
+    use tauri::{Manager, WebviewWindow};
+
+    use crate::vault::memory::MemoryBackend;
+    use crate::vault::Vault;
+    use crate::NativeState;
+
+    fn build_app(
+        context: tauri::Context<tauri::test::MockRuntime>,
+    ) -> tauri::App<tauri::test::MockRuntime> {
+        mock_builder()
+            .manage(NativeState {
+                vault: Vault::new(Box::new(MemoryBackend::new())),
+            })
+            .invoke_handler(tauri::generate_handler![
+                super::secure_store_load,
+                super::secure_store_set,
+                super::secure_store_remove,
+                super::secure_store_clear_prefix,
+            ])
+            .build(context)
+            .expect("failed to build test app")
+    }
+
+    fn window(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        label: &str,
+    ) -> WebviewWindow<tauri::test::MockRuntime> {
+        tauri::WebviewWindowBuilder::new(app, label, Default::default())
+            .build()
+            .unwrap()
+    }
+
+    fn invoke(
+        w: &WebviewWindow<tauri::test::MockRuntime>,
+        cmd: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, serde_json::Value> {
+        let res = get_ipc_response(
+            w,
+            InvokeRequest {
+                cmd: cmd.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: "tauri://localhost".parse().unwrap(),
+                body: InvokeBody::Json(json!({ "payload": payload })),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        );
+        res.map(|b| b.deserialize::<serde_json::Value>().unwrap())
+    }
+
+    fn vault_entries(app: &tauri::App<tauri::test::MockRuntime>) -> serde_json::Value {
+        json!({ "entries": app.state::<NativeState>().vault.load().unwrap() })
+    }
+
+    /// Guard layer: no ACL manifest, so only the Rust window-label guard is
+    /// exercised. The selection window must not write the shared vault.
+    #[test]
+    fn guard_selection_cannot_write_vault() {
+        let app = build_app(mock_context(noop_assets()));
+        let main = window(&app, "main");
+        let selection = window(&app, "selection");
+
+        // main writes two entries
+        assert!(invoke(
+            &main,
+            "secure_store_set",
+            json!({"key": "tok", "value": "v1"})
+        )
+        .is_ok());
+        assert!(invoke(
+            &main,
+            "secure_store_set",
+            json!({"key": "pkce", "value": "v2"})
+        )
+        .is_ok());
+        let before = vault_entries(&app);
+
+        for (cmd, payload) in [
+            ("secure_store_set", json!({"key": "tok", "value": "evil"})),
+            ("secure_store_remove", json!({"key": "tok"})),
+            ("secure_store_clear_prefix", json!({"prefix": "t"})),
+        ] {
+            let err = match invoke(&selection, cmd, payload) {
+                Ok(v) => panic!("selection {cmd} unexpectedly succeeded: {v}"),
+                Err(e) => e,
+            };
+            assert_eq!(
+                err["code"], "permission_denied",
+                "selection {cmd} must fail with permission_denied, got {err}"
+            );
+        }
+        assert_eq!(vault_entries(&app), before, "vault must be unchanged");
+
+        // selection can still read what main wrote
+        let loaded = invoke(&selection, "secure_store_load", json!(null)).unwrap();
+        assert_eq!(loaded["entries"]["tok"], "v1");
+        assert_eq!(loaded["entries"]["pkce"], "v2");
+
+        // main set/remove/load all work
+        assert!(invoke(&main, "secure_store_remove", json!({"key": "pkce"})).is_ok());
+        let loaded = invoke(&main, "secure_store_load", json!(null)).unwrap();
+        assert!(loaded["entries"]["pkce"].is_null());
+        assert_eq!(loaded["entries"]["tok"], "v1");
+    }
+
+    /// ACL layer, macOS only (the selection capability is macOS-only): built
+    /// with the real generated context so capabilities/*.json are enforced.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn acl_selection_cannot_write_vault() {
+        let app = build_app(tauri::generate_context!(test = true));
+        let main = window(&app, "main");
+        let selection = window(&app, "selection");
+
+        assert!(invoke(
+            &main,
+            "secure_store_set",
+            json!({"key": "tok", "value": "v1"})
+        )
+        .is_ok());
+        let before = vault_entries(&app);
+
+        for (cmd, payload) in [
+            ("secure_store_set", json!({"key": "tok", "value": "evil"})),
+            ("secure_store_remove", json!({"key": "tok"})),
+            ("secure_store_clear_prefix", json!({"prefix": "t"})),
+        ] {
+            let err = match invoke(&selection, cmd, payload) {
+                Ok(v) => panic!("selection {cmd} unexpectedly succeeded: {v}"),
+                Err(e) => e,
+            };
+            // must be the ACL-layer rejection (a plain string containing
+            // "not allowed"), not the Rust guard's permission_denied object —
+            // otherwise this test could not detect a capability regression
+            let as_str = err.as_str().unwrap_or_else(|| {
+                panic!("selection {cmd} rejection must be the ACL string, got object {err}")
+            });
+            assert!(
+                as_str.contains("not allowed"),
+                "selection {cmd} rejection must be the ACL-layer error, got {as_str:?}"
+            );
+            assert_ne!(
+                err["code"], "permission_denied",
+                "selection {cmd} must be stopped at the ACL layer, before the Rust guard"
+            );
+        }
+        assert_eq!(vault_entries(&app), before, "vault must be unchanged");
+
+        // selection load is granted by the capability
+        let loaded = invoke(&selection, "secure_store_load", json!(null)).unwrap();
+        assert_eq!(loaded["entries"]["tok"], "v1");
+
+        // main retains full access
+        assert!(invoke(
+            &main,
+            "secure_store_set",
+            json!({"key": "k2", "value": "x"})
+        )
+        .is_ok());
+        assert!(invoke(&main, "secure_store_remove", json!({"key": "k2"})).is_ok());
+        assert!(invoke(&main, "secure_store_load", json!(null)).is_ok());
     }
 }

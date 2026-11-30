@@ -49,9 +49,14 @@ by `node scripts/check-ipc-fixtures.mjs` (requires `pnpm build` first).
 All errors are `NativeError`-shaped. Window guards: commands marked *main*
 return `permission_denied` from any other window.
 
-- `secure_store_load() -> { entries: Record<string, string> }` — full vault map.
+- `secure_store_load() -> { entries: Record<string, string> }` — full vault map
+  (both windows).
 - `secure_store_set({ key, value }) -> null`, `secure_store_remove({ key }) -> null`,
-  `secure_store_clear_prefix({ prefix }) -> null` (*main*). Limits: key
+  `secure_store_clear_prefix({ prefix }) -> null` (*main*). The selection
+  window is read-only at the native boundary: it keeps only
+  `secure_store_load`, enforced twice — the selection capability does not
+  grant set/remove/clear_prefix and the commands themselves require the
+  `main` window label. Limits: key
   1..=256 chars `[A-Za-z0-9._:-]`, value <= 64 KiB, <= 256 entries.
 - `open_oauth_url({ url }) -> null` (*main*) — url must be https, origin
   equal to the compiled `OMNISPARK_PUBLIC_ORIGIN`, path exactly
@@ -74,6 +79,15 @@ return `permission_denied` from any other window.
 - OAuth: call `start_oauth_loopback` (macOS) or use the custom scheme,
   build the start URL, then `open_oauth_url`.
 - Android dismiss finishes the activity; the webview state is discarded.
+- Android `promote_selection_to_main_window` (续聊) is called from the *main*
+  window (the sheet lives inside it) after the REST promote succeeds. It
+  completes the process-text session without a replacement — the source app
+  later receives RESULT_CANCELED and nothing is written back — detaches the
+  activity from the session (a stray later dismiss resolves `no_session`
+  instead of finishing the main UI), flips the launch mode back to `main`,
+  keeps MainActivity open and queues the `open_conversation` intent exactly
+  like on macOS. On iOS the command is `unsupported_platform` and queues
+  nothing.
 
 ## macOS selection toolbar notes
 

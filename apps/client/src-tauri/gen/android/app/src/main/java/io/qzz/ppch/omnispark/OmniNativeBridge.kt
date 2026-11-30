@@ -85,6 +85,27 @@ object OmniNativeBridge {
         pendingPushes.clear()
     }
 
+    /**
+     * 续聊 promote: the session is completed without a replacement (the
+     * source app later gets RESULT_CANCELED, nothing is written back) and the
+     * activity is detached from the sheet, so wasOpenedForSession flips false
+     * and a stray dismissSheet resolves no_session instead of finishing the
+     * main UI. The activity itself stays open.
+     */
+    @Synchronized
+    fun promoteToMain(): String {
+        val session = ProcessTextSession.active
+        return if (session != null && session.token == acceptedToken && !session.completed) {
+            ProcessTextSession.complete(null)
+            acceptedToken = null
+            notifySessionEnded()
+            Log.i(TAG, "process-text session promoted to main")
+            "promoted"
+        } else {
+            "no_session"
+        }
+    }
+
     fun notifySessionEnded() {
         val h = handler ?: return
         val msg = JSObject()

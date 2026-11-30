@@ -48,3 +48,6 @@ block2 = "0.6"
 security-framework = "3"
 core-foundation = "0.10"
 security-framework-sys = "2"
+
+[dev-dependencies]
+tauri = { version = "~2.12.7", features = ["macos-private-api", "test"] }

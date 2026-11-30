@@ -16,8 +16,6 @@
     "allow-hide-selection-window",
     "allow-set-selection-window-pinned",
     "allow-promote-selection-to-main-window",
-    "allow-secure-store-load",
-    "allow-secure-store-set",
-    "allow-secure-store-remove"
+    "allow-secure-store-load"
   ]
 }

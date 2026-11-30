@@ -174,6 +174,22 @@ pub fn dismiss_sheet(payload: DismissAndroidSheetPayload) -> Result<(), NativeEr
     }
 }
 
+/* ======================== §7.3 promote (续聊) ======================== */
+
+#[derive(Debug, Deserialize)]
+struct PromoteResponse {
+    status: String,
+}
+
+/// Kotlin completes the active session without a replacement and detaches
+/// the activity from it. Both statuses are fine: "no_session" means the
+/// session already ended, which is the same end state.
+pub fn promote_to_main() -> Result<(), NativeError> {
+    let response: PromoteResponse = call("promoteToMain", serde_json::json!({}))?;
+    log::info!("android promote_to_main: {}", response.status);
+    Ok(())
+}
+
 /* ======================== launch mode ======================== */
 
 #[derive(Debug, Deserialize)]

@@ -92,6 +92,13 @@ class OmniNativePlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun promoteToMain(invoke: Invoke) {
+        val ret = JSObject()
+        ret.put("status", OmniNativeBridge.promoteToMain())
+        invoke.resolve(ret)
+    }
+
+    @Command
     fun vaultRead(invoke: Invoke) {
         try {
             val ret = JSObject()
