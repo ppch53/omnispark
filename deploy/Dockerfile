@@ -17,7 +17,12 @@ COPY tsconfig.base.json ./
 COPY packages/shared packages/shared
 COPY apps/server apps/server
 COPY apps/client apps/client
+# deployment builds always use the real same-origin backend (plain ENV so it cannot be overridden)
+ENV VITE_USE_MOCK=false
 RUN pnpm --filter @omnispark/shared build && pnpm --filter @omnispark/server build && pnpm --filter @omnispark/client build
+# strict-umask checkouts leave files 0600/0700 and vite copies public/ assets preserving mode;
+# the runtime stage runs as non-root, so make the copied artifacts world-readable (this stage is discarded, no layer bloat)
+RUN chmod -R a+rX package.json pnpm-workspace.yaml packages/shared/package.json packages/shared/dist apps/server/package.json apps/server/dist apps/client/dist
 
 FROM node:22-bookworm-slim AS runtime
 ENV NODE_ENV=production
@@ -25,12 +30,12 @@ WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@12.23.0 --activate
 
 COPY --from=build /repo/node_modules ./node_modules
-COPY --from=build /repo/package.json ./package.json
-COPY --from=build /repo/pnpm-workspace.yaml ./pnpm-workspace.yaml
-COPY --from=build /repo/packages/shared/package.json ./packages/shared/package.json
+COPY --from=build --chmod=0644 /repo/package.json ./package.json
+COPY --from=build --chmod=0644 /repo/pnpm-workspace.yaml ./pnpm-workspace.yaml
+COPY --from=build --chmod=0644 /repo/packages/shared/package.json ./packages/shared/package.json
 COPY --from=build /repo/packages/shared/dist ./packages/shared/dist
 COPY --from=build /repo/packages/shared/node_modules ./packages/shared/node_modules
-COPY --from=build /repo/apps/server/package.json ./apps/server/package.json
+COPY --from=build --chmod=0644 /repo/apps/server/package.json ./apps/server/package.json
 COPY --from=build /repo/apps/server/dist ./apps/server/dist
 COPY --from=build /repo/apps/server/node_modules ./apps/server/node_modules
 COPY --from=build /repo/apps/client/dist ./apps/client/dist
