@@ -22,7 +22,8 @@ ENV VITE_USE_MOCK=false
 RUN pnpm --filter @omnispark/shared build && pnpm --filter @omnispark/server build && pnpm --filter @omnispark/client build
 # strict-umask checkouts leave files 0600/0700 and vite copies public/ assets preserving mode;
 # the runtime stage runs as non-root, so make the copied artifacts world-readable (this stage is discarded, no layer bloat)
-RUN chmod -R a+rX package.json pnpm-workspace.yaml packages/shared/package.json packages/shared/dist apps/server/package.json apps/server/dist apps/client/dist
+RUN chmod 0644 package.json pnpm-workspace.yaml packages/shared/package.json apps/server/package.json \
+  && chmod -R u=rwX,go=rX packages/shared/dist apps/server/dist apps/client/dist
 
 FROM node:22-bookworm-slim AS runtime
 ENV NODE_ENV=production
@@ -30,19 +31,22 @@ WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@12.23.0 --activate
 
 COPY --from=build /repo/node_modules ./node_modules
-COPY --from=build --chmod=0644 /repo/package.json ./package.json
-COPY --from=build --chmod=0644 /repo/pnpm-workspace.yaml ./pnpm-workspace.yaml
-COPY --from=build --chmod=0644 /repo/packages/shared/package.json ./packages/shared/package.json
+COPY --from=build /repo/package.json /repo/pnpm-workspace.yaml ./
+COPY --from=build /repo/packages/shared/package.json ./packages/shared/package.json
 COPY --from=build /repo/packages/shared/dist ./packages/shared/dist
 COPY --from=build /repo/packages/shared/node_modules ./packages/shared/node_modules
-COPY --from=build --chmod=0644 /repo/apps/server/package.json ./apps/server/package.json
+COPY --from=build /repo/apps/server/package.json ./apps/server/package.json
 COPY --from=build /repo/apps/server/dist ./apps/server/dist
 COPY --from=build /repo/apps/server/node_modules ./apps/server/node_modules
 COPY --from=build /repo/apps/client/dist ./apps/client/dist
 
 RUN groupadd -r omnispark && useradd -r -g omnispark omnispark \
-  && mkdir -p /data && chown omnispark:omnispark /data
+  && mkdir -p /data && chown omnispark:omnispark /data \
+  && chmod 0755 /app/apps /app/apps/server /app/apps/client /app/packages /app/packages/shared
 USER omnispark
+RUN test -r package.json && test -r packages/shared/package.json && test -r apps/server/package.json \
+  && test -r apps/client/dist/index.html && node --check apps/server/dist/index.js \
+  && cd apps/server && node --input-type=module -e "await import('@omnispark/shared')"
 VOLUME /data
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
