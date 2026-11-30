@@ -82,8 +82,9 @@ export interface SessionEstablishResult {
 }
 
 export interface BackupResult {
-  ok: boolean;
+  key: string;
   snapshotKey: string;
+  sizeBytes: number;
   createdAt: number;
 }
 
@@ -151,7 +152,7 @@ export interface OmniSparkBackendAdapter {
   listMembers(): Promise<User[]>;
   createMember(req: CreateMemberAccessKeyRequest): Promise<MemberAccessKeyCreatedResponse>;
   rotateMemberKey(userId: string): Promise<MemberAccessKeyCreatedResponse>;
-  setMemberDisabled(userId: string, disabled: boolean): Promise<User>;
+  setMemberDisabled(userId: string, disabled: boolean): Promise<void>;
   triggerBackup(): Promise<BackupResult>;
 
   /* Realtime WebSocket */
