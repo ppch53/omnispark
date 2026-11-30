@@ -1,0 +1,20 @@
+{
+  "schema": "TakePendingIntentsResponseSchema",
+  "valid": [
+    { "intents": [] },
+    {
+      "intents": [
+        {
+          "id": "open-1",
+          "receivedAt": 1700000000000,
+          "kind": "open_conversation",
+          "payload": { "conversationId": "c", "focusMessageId": null }
+        }
+      ]
+    }
+  ],
+  "invalid": [
+    {},
+    { "intents": [{ "id": "x" }] }
+  ]
+}

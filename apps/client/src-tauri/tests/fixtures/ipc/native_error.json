@@ -1,0 +1,16 @@
+{
+  "schema": "NativeErrorSchema",
+  "valid": [
+    { "code": "permission_denied", "message": "nope" },
+    { "code": "unsupported_platform", "message": "x" },
+    { "code": "not_found", "message": "x" },
+    { "code": "invalid_state", "message": "x" },
+    { "code": "internal", "message": "x" }
+  ],
+  "invalid": [
+    { "code": "bogus", "message": "x" },
+    { "code": "internal", "message": "" },
+    { "code": "internal" },
+    { "message": "x" }
+  ]
+}

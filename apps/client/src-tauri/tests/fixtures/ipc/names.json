@@ -1,0 +1,23 @@
+{
+  "windows": ["main", "selection"],
+  "events": [
+    "native://selection-toolbar-show",
+    "native://selection-window-hidden",
+    "native://mac-permission-changed",
+    "native://intent-queued"
+  ],
+  "commands": [
+    "get_platform_capabilities",
+    "get_launch_context",
+    "take_pending_native_intents",
+    "get_mac_permissions",
+    "open_mac_accessibility_settings",
+    "set_mac_selection_config",
+    "expand_selection_window",
+    "resize_selection_window",
+    "hide_selection_window",
+    "set_selection_window_pinned",
+    "promote_selection_to_main_window",
+    "dismiss_android_sheet"
+  ]
+}

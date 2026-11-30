@@ -1,0 +1,37 @@
+{
+  "schema": "PlatformCapabilitiesSchema",
+  "valid": [
+    {
+      "platform": "macos",
+      "supportsGlobalSelection": true,
+      "supportsFloatingMiniToolbar": true,
+      "supportsProcessTextMenu": false,
+      "supportsBackgroundSync": true,
+      "supportsAccessibilityPermission": true,
+      "appVersion": "0.1.0",
+      "osVersion": "macOS 15.1"
+    }
+  ],
+  "invalid": [
+    {
+      "platform": "amiga",
+      "supportsGlobalSelection": true,
+      "supportsFloatingMiniToolbar": true,
+      "supportsProcessTextMenu": false,
+      "supportsBackgroundSync": true,
+      "supportsAccessibilityPermission": true,
+      "appVersion": "0.1.0",
+      "osVersion": "macOS 15.1"
+    },
+    {
+      "platform": "macos",
+      "supportsGlobalSelection": true,
+      "supportsFloatingMiniToolbar": true,
+      "supportsProcessTextMenu": false,
+      "supportsBackgroundSync": true,
+      "supportsAccessibilityPermission": true,
+      "appVersion": "",
+      "osVersion": "macOS 15.1"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "schema": "SelectionWindowHiddenEventSchema",
+  "valid": [
+    { "selectionId": "abc", "reason": "escape" },
+    { "selectionId": null, "reason": "outside_click" },
+    { "selectionId": "x", "reason": "app_switch" },
+    { "selectionId": "x", "reason": "new_selection" },
+    { "selectionId": "x", "reason": "back" },
+    { "selectionId": "x", "reason": "command" }
+  ],
+  "invalid": [
+    { "selectionId": "", "reason": "escape" },
+    { "selectionId": "abc", "reason": "bogus" },
+    { "selectionId": "abc" },
+    { "reason": "escape" }
+  ]
+}

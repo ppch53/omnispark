@@ -1,0 +1,86 @@
+# OmniSpark native layer (Tauri v2)
+
+The Rust crate behind the OmniSpark desktop/mobile client. Implements the
+frozen IPC contract of `packages/shared/src/tauri-ipc.ts` (12 commands,
+4 events, 2 windows), the macOS selection toolbar, the secure credential
+vault, and OAuth plumbing (deep links + loopback).
+
+## Build
+
+```sh
+# desktop dev
+pnpm --filter @omnispark/client tauri dev
+
+# production bundle — PUBLIC_ORIGIN is required for a deployment build
+PUBLIC_ORIGIN=https://chat.example.com node scripts/gen-public-config.mjs
+PUBLIC_ORIGIN=https://chat.example.com \
+VITE_API_BASE_URL=https://chat.example.com VITE_USE_MOCK=false \
+pnpm --filter @omnispark/client tauri build --config src-tauri/tauri.public.conf.json
+```
+
+`gen-public-config.mjs` validates the origin (https only; http only for
+localhost with `OMNISPARK_ALLOW_INSECURE_DEV=1`; no wildcards/paths) and
+writes the gitignored `tauri.public.conf.json` overlay: CSP connect/img
+sources plus the https App Link deep-link entry. `build.rs` independently
+embeds the same origin as `OMNISPARK_PUBLIC_ORIGIN`, which is what
+`open_oauth_url` checks start URLs against.
+
+Tests/lints: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
+`cargo test --locked` from this directory. Golden IPC fixtures live in
+`tests/fixtures/ipc/*.json` and are cross-validated against the Zod schemas
+by `node scripts/check-ipc-fixtures.mjs` (requires `pnpm build` first).
+
+## Signing and secrets
+
+- macOS bundles default to ad-hoc signing (`signingIdentity: "-"`); CI
+  overrides with `APPLE_SIGNING_IDENTITY`. The credential vault item's
+  keychain ACL is bound to the code-signing designated requirement, so a
+  stable CI certificate keeps vault access across upgrades.
+- iOS requires a development team/provisioning as usual; the vault uses
+  `AfterFirstUnlockThisDeviceOnly` accessibility (never synced, never backed
+  up).
+- No secrets are ever stored in this repo or in the app config dir. User
+  credentials live exclusively in the OS-protected vault (one item holding
+  the JSON key/value map; Android uses a Keystore AES-256-GCM wrapped blob
+  in private SharedPreferences). Logs must never include vault values.
+
+## Extra native commands (beyond the frozen 12)
+
+All errors are `NativeError`-shaped. Window guards: commands marked *main*
+return `permission_denied` from any other window.
+
+- `secure_store_load() -> { entries: Record<string, string> }` — full vault map.
+- `secure_store_set({ key, value }) -> null`, `secure_store_remove({ key }) -> null`,
+  `secure_store_clear_prefix({ prefix }) -> null` (*main*). Limits: key
+  1..=256 chars `[A-Za-z0-9._:-]`, value <= 64 KiB, <= 256 entries.
+- `open_oauth_url({ url }) -> null` (*main*) — url must be https, origin
+  equal to the compiled `OMNISPARK_PUBLIC_ORIGIN`, path exactly
+  `/api/auth/oauth/{github,google}/start`, no userinfo/fragment. Opens in
+  the system browser (macOS/Android) or `ASWebAuthenticationSession` (iOS).
+- `start_oauth_loopback() -> { port, redirectUri }` (*main*, macOS only) —
+  binds `127.0.0.1:0`, serves exactly one `GET /auth/callback` (10 minute
+  lifetime, 8 KiB head limit), then closes; a new call replaces the
+  previous listener. `redirectUri` is `http://127.0.0.1:<port>/auth/callback`.
+
+## Frontend coordination
+
+- Hydrate `SecureCredentialBackend` once via `secure_store_load`, write
+  through with `secure_store_set/remove/clear_prefix` asynchronously.
+- Only the `main` window refreshes tokens; the selection webview re-reads
+  via `secure_store_load` on 401 (parallel refresh rotation revokes the
+  device family).
+- `take_pending_native_intents` from the selection window always returns
+  `{ intents: [] }` by design.
+- OAuth: call `start_oauth_loopback` (macOS) or use the custom scheme,
+  build the start URL, then `open_oauth_url`.
+- Android dismiss finishes the activity; the webview state is discarded.
+
+## macOS selection toolbar notes
+
+The `selection` NSPanel is created in Rust at setup (hidden, transparent,
+non-activating, floating, all-spaces). Capture pipeline: NSEvent mouse
+monitors (main thread) → worker thread → AX first (`AXSelectedText` +
+`AXBoundsForRange`), clipboard fallback with exact pasteboard restore only
+when AX yields nothing. Gates: config enabled, `AXIsProcessTrusted`,
+frontmost app not us / not blacklisted (built-in terminals + password
+managers, plus user entries), no secure input, no secure text field focus.

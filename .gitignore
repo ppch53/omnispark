@@ -35,9 +35,9 @@ Thumbs.db
 !.vscode/settings.json
 
 # Mobile / Tauri artifacts
-apps/client/src-tauri/gen/
 apps/client/src-tauri/target/
 *.apk
 *.aab
 *.ipa
 *.dmg
+apps/client/src-tauri/tauri.public.conf.json

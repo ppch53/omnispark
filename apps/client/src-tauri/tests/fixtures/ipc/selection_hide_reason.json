@@ -1,0 +1,5 @@
+{
+  "schema": "SelectionHideReasonSchema",
+  "valid": ["outside_click", "escape", "app_switch", "new_selection", "back", "command"],
+  "invalid": ["click", "", null]
+}

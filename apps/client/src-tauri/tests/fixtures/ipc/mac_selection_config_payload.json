@@ -1,0 +1,37 @@
+{
+  "schema": "MacSelectionConfigPayloadSchema",
+  "valid": [
+    { "enabled": true, "appBlacklist": [] },
+    {
+      "enabled": false,
+      "triggerMode": "shortcut",
+      "modifierKey": "option",
+      "globalShortcut": "CmdOrCtrl+Shift+Space",
+      "minChars": 3,
+      "autoHideMs": 5000,
+      "appBlacklist": ["com.example.one", "Editor"]
+    },
+    {
+      "enabled": true,
+      "triggerMode": "modifier",
+      "modifierKey": null,
+      "globalShortcut": null,
+      "minChars": 50,
+      "autoHideMs": null,
+      "appBlacklist": []
+    }
+  ],
+  "invalid": [
+    { "appBlacklist": [] },
+    { "enabled": true },
+    { "enabled": true, "triggerMode": "bogus", "appBlacklist": [] },
+    { "enabled": true, "modifierKey": "meta", "appBlacklist": [] },
+    { "enabled": true, "globalShortcut": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "appBlacklist": [] },
+    { "enabled": true, "minChars": 0, "appBlacklist": [] },
+    { "enabled": true, "minChars": 51, "appBlacklist": [] },
+    { "enabled": true, "minChars": 1.5, "appBlacklist": [] },
+    { "enabled": true, "autoHideMs": 999, "appBlacklist": [] },
+    { "enabled": true, "autoHideMs": 60001, "appBlacklist": [] },
+    { "enabled": true, "appBlacklist": ["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"] }
+  ]
+}

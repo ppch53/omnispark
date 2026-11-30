@@ -1,0 +1,249 @@
+//! Accessibility capture (runs on the capture worker thread, never the main
+//! thread — AX calls can block on the target application).
+//!
+//! Uses the stable C API of ApplicationServices directly: the objc2 binding
+//! crates do not expose the AXUIElement attribute-copying surface we need.
+
+use std::ffi::c_void;
+
+use objc2_core_foundation::{CFRange, CFRetained, CFString, CGRect};
+
+type CFTypeRef = *const c_void;
+type AXUIElementRef = CFTypeRef;
+type AXError = i32;
+
+const AX_VALUE_TYPE_CF_RANGE: u32 = 4;
+const AX_VALUE_TYPE_CG_RECT: u32 = 3;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> bool;
+    fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+    fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout: f32) -> AXError;
+    fn AXUIElementCopyAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFTypeRef,
+        value: *mut CFTypeRef,
+    ) -> AXError;
+    fn AXUIElementCopyParameterizedAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFTypeRef,
+        parameter: CFTypeRef,
+        value: *mut CFTypeRef,
+    ) -> AXError;
+    fn AXValueGetValue(value: CFTypeRef, type_: u32, out: *mut c_void) -> bool;
+    fn IsSecureEventInputEnabled() -> bool;
+}
+
+extern "C" {
+    fn CFRelease(cf: CFTypeRef);
+}
+
+pub fn is_process_trusted() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}
+
+/// Registers the app in the accessibility list (with the system prompt).
+pub fn prompt_for_trust() {
+    use objc2_core_foundation::CFBoolean;
+    // {kAXTrustedCheckOptionPrompt: true} — a one-entry CFDictionary built
+    // manually because the callback structs live in the framework itself
+    extern "C" {
+        fn CFDictionaryCreate(
+            allocator: CFTypeRef,
+            keys: *const CFTypeRef,
+            values: *const CFTypeRef,
+            num: isize,
+            key_cb: CFTypeRef,
+            value_cb: CFTypeRef,
+        ) -> CFTypeRef;
+    }
+    let key = CFString::from_str("AXTrustedCheckOptionPrompt");
+    let value = CFBoolean::new(true);
+    let keys_arr = [CFRetained::as_ptr(&key).as_ptr() as CFTypeRef];
+    let vals_arr = [value as *const objc2_core_foundation::CFBoolean as CFTypeRef];
+    let dict = unsafe {
+        CFDictionaryCreate(
+            std::ptr::null(),
+            keys_arr.as_ptr(),
+            vals_arr.as_ptr(),
+            1,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if !dict.is_null() {
+        unsafe {
+            let _ = AXIsProcessTrustedWithOptions(dict);
+            CFRelease(dict);
+        }
+    }
+}
+
+pub fn secure_input_enabled() -> bool {
+    unsafe { IsSecureEventInputEnabled() }
+}
+
+fn cfstr(s: &str) -> CFRetained<CFString> {
+    CFString::from_str(s)
+}
+
+struct CfGuard(CFTypeRef);
+impl CfGuard {
+    fn new(p: CFTypeRef) -> Option<Self> {
+        if p.is_null() {
+            None
+        } else {
+            Some(Self(p))
+        }
+    }
+}
+impl Drop for CfGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+fn copy_attr(element: AXUIElementRef, attr: &CFRetained<CFString>) -> Option<CfGuard> {
+    let mut out: CFTypeRef = std::ptr::null();
+    let err = unsafe {
+        AXUIElementCopyAttributeValue(
+            element,
+            CFRetained::as_ptr(attr).as_ptr() as CFTypeRef,
+            &mut out,
+        )
+    };
+    if err != 0 {
+        if !out.is_null() {
+            unsafe { CFRelease(out) };
+        }
+        return None;
+    }
+    CfGuard::new(out)
+}
+
+fn attr_string(element: AXUIElementRef, attr: &str) -> Option<String> {
+    let key = cfstr(attr);
+    let guard = copy_attr(element, &key)?;
+    // the value must be a CFString
+    let cfstr_ref = guard.0 as *const CFString;
+    let s = unsafe { &*cfstr_ref };
+    Some(s.to_string())
+}
+
+/// (role, subrole) of the currently focused UI element.
+pub fn focused_role_subrole() -> (Option<String>, Option<String>) {
+    let sys = unsafe { AXUIElementCreateSystemWide() };
+    if sys.is_null() {
+        return (None, None);
+    }
+    let sys_guard = CfGuard(sys);
+    let focused_key = cfstr("AXFocusedUIElement");
+    let Some(focused) = copy_attr(sys_guard.0, &focused_key) else {
+        return (None, None);
+    };
+    let role = attr_string(focused.0, "AXRole");
+    let subrole = attr_string(focused.0, "AXSubrole");
+    (role, subrole)
+}
+
+pub struct AxCapture {
+    pub text: Option<String>,
+    /// anchor in top-left logical global coords, when AX bounds are available
+    pub anchor: Option<(f64, f64, f64, f64)>,
+}
+
+/// AX capture: system-wide focused element → AXSelectedText + bounds of the
+/// selected range. Returns empty Options when nothing is selected.
+pub fn capture_selected_text() -> AxCapture {
+    let empty = AxCapture {
+        text: None,
+        anchor: None,
+    };
+    let sys = unsafe { AXUIElementCreateSystemWide() };
+    if sys.is_null() {
+        return empty;
+    }
+    let sys_guard = CfGuard(sys);
+    // 250 ms messaging timeout — never block the worker on a hung app
+    unsafe {
+        AXUIElementSetMessagingTimeout(sys_guard.0, 0.25);
+    }
+    let focused_key = cfstr("AXFocusedUIElement");
+    let Some(focused) = copy_attr(sys_guard.0, &focused_key) else {
+        return empty;
+    };
+    let text = attr_string(focused.0, "AXSelectedText");
+
+    let anchor = (|| {
+        let range_key = cfstr("AXSelectedTextRange");
+        let range_val = copy_attr(focused.0, &range_key)?;
+        // extract the CFRange from the AXValue
+        let mut range = CFRange {
+            location: 0,
+            length: 0,
+        };
+        let ok = unsafe {
+            AXValueGetValue(
+                range_val.0,
+                AX_VALUE_TYPE_CF_RANGE,
+                &mut range as *mut CFRange as *mut c_void,
+            )
+        };
+        if !ok {
+            return None;
+        }
+        // parameterize AXBoundsForRange with the same range value
+        let bounds_key = cfstr("AXBoundsForRange");
+        let mut out: CFTypeRef = std::ptr::null();
+        let err = unsafe {
+            AXUIElementCopyParameterizedAttributeValue(
+                focused.0,
+                CFRetained::as_ptr(&bounds_key).as_ptr() as CFTypeRef,
+                range_val.0,
+                &mut out,
+            )
+        };
+        if err != 0 {
+            if !out.is_null() {
+                unsafe { CFRelease(out) };
+            }
+            return None;
+        }
+        let bounds_guard = CfGuard::new(out)?;
+        let mut rect = CGRect::default();
+        let ok = unsafe {
+            AXValueGetValue(
+                bounds_guard.0,
+                AX_VALUE_TYPE_CG_RECT,
+                &mut rect as *mut CGRect as *mut c_void,
+            )
+        };
+        if !ok {
+            return None;
+        }
+        Some((
+            rect.origin.x,
+            rect.origin.y,
+            rect.size.width,
+            rect.size.height,
+        ))
+    })();
+
+    AxCapture { text, anchor }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusted_check_does_not_crash() {
+        // on CI/dev machines the value itself is environment-dependent
+        let _ = is_process_trusted();
+        let _ = secure_input_enabled();
+    }
+}

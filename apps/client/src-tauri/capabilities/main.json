@@ -1,0 +1,23 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-capability",
+  "description": "Main window capabilities",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-get-platform-capabilities",
+    "allow-get-launch-context",
+    "allow-take-pending-native-intents",
+    "allow-get-mac-permissions",
+    "allow-open-mac-accessibility-settings",
+    "allow-set-mac-selection-config",
+    "allow-dismiss-android-sheet",
+    "allow-secure-store-load",
+    "allow-secure-store-set",
+    "allow-secure-store-remove",
+    "allow-secure-store-clear-prefix",
+    "allow-open-oauth-url",
+    "allow-start-oauth-loopback"
+  ]
+}

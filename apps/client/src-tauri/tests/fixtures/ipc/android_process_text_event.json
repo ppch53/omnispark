@@ -1,0 +1,14 @@
+{
+  "schema": "AndroidProcessTextEventSchema",
+  "valid": [
+    { "text": "hello", "truncated": false, "presetId": "translate", "readOnly": false, "sourcePackage": "com.example" },
+    { "text": "hello", "truncated": true, "presetId": "explain", "readOnly": true, "sourcePackage": null },
+    { "text": "hello", "truncated": false, "presetId": "translate", "readOnly": false }
+  ],
+  "invalid": [
+    { "text": "", "truncated": false, "presetId": "translate", "readOnly": false },
+    { "text": "hello", "truncated": false, "presetId": "", "readOnly": false },
+    { "text": "hello", "truncated": false, "presetId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "readOnly": false },
+    { "truncated": false, "presetId": "translate", "readOnly": false }
+  ]
+}

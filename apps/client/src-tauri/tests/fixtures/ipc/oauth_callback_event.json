@@ -1,0 +1,15 @@
+{
+  "schema": "OAuthCallbackEventSchema",
+  "valid": [
+    { "ok": true, "code": "abc", "state": "st" },
+    { "ok": false, "error": "access_denied" },
+    { "ok": false, "error": "access_denied", "errorDescription": "nope", "state": "st" }
+  ],
+  "invalid": [
+    { "ok": true, "code": "", "state": "st" },
+    { "ok": true, "state": "st" },
+    { "ok": false, "error": "" },
+    { "ok": true, "error": "e" },
+    { "code": "abc", "state": "st" }
+  ]
+}

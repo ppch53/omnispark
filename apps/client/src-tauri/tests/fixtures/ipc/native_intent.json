@@ -1,0 +1,48 @@
+{
+  "schema": "NativeIntentSchema",
+  "valid": [
+    {
+      "id": "pt-1",
+      "receivedAt": 1700000000000,
+      "kind": "android_process_text",
+      "payload": { "text": "hi", "truncated": false, "presetId": "translate", "readOnly": false, "sourcePackage": null }
+    },
+    {
+      "id": "oauth-abc",
+      "receivedAt": 1700000000000,
+      "kind": "oauth_callback",
+      "payload": { "ok": true, "code": "c", "state": "s" }
+    },
+    {
+      "id": "open-1",
+      "receivedAt": 0,
+      "kind": "open_conversation",
+      "payload": { "conversationId": "c", "focusMessageId": null }
+    }
+  ],
+  "invalid": [
+    {
+      "id": "",
+      "receivedAt": 1700000000000,
+      "kind": "open_conversation",
+      "payload": { "conversationId": "c", "focusMessageId": null }
+    },
+    {
+      "id": "x",
+      "receivedAt": -1,
+      "kind": "open_conversation",
+      "payload": { "conversationId": "c", "focusMessageId": null }
+    },
+    {
+      "id": "x",
+      "receivedAt": 1700000000000,
+      "kind": "bogus",
+      "payload": {}
+    },
+    {
+      "id": "x",
+      "receivedAt": 1700000000000,
+      "kind": "open_conversation"
+    }
+  ]
+}

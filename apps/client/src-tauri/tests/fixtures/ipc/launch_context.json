@@ -1,0 +1,12 @@
+{
+  "schema": "LaunchContextSchema",
+  "valid": [
+    { "mode": "main" },
+    { "mode": "process_text_sheet" },
+    { "mode": "selection_panel" }
+  ],
+  "invalid": [
+    { "mode": "bogus" },
+    {}
+  ]
+}

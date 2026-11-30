@@ -1,0 +1,12 @@
+{
+  "schema": "MonitorInfoSchema",
+  "valid": [
+    { "scaleFactor": 2, "workArea": { "x": 0, "y": 25, "width": 1440, "height": 875 } }
+  ],
+  "invalid": [
+    { "scaleFactor": 0, "workArea": { "x": 0, "y": 25, "width": 1440, "height": 875 } },
+    { "scaleFactor": -1, "workArea": { "x": 0, "y": 25, "width": 1440, "height": 875 } },
+    { "scaleFactor": 2 },
+    { "workArea": { "x": 0, "y": 25, "width": 1440, "height": 875 } }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "schema": "PromoteSelectionToMainWindowPayloadSchema",
+  "valid": [
+    { "conversationId": "c", "focusMessageId": "m" },
+    { "conversationId": "c", "focusMessageId": null },
+    { "conversationId": "c" }
+  ],
+  "invalid": [
+    { "conversationId": "" },
+    { "conversationId": "c", "focusMessageId": "" },
+    {}
+  ]
+}

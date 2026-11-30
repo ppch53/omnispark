@@ -1,0 +1,11 @@
+{
+  "schema": "ResizeSelectionWindowPayloadSchema",
+  "valid": [
+    { "selectionId": "s", "height": 300 }
+  ],
+  "invalid": [
+    { "selectionId": "", "height": 300 },
+    { "selectionId": "s", "height": 0 },
+    { "selectionId": "s", "height": 1201 }
+  ]
+}
