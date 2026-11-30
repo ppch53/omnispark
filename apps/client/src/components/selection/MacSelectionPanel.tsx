@@ -15,6 +15,7 @@ import {
 import React, { useEffect, useRef, useState } from "react";
 import { nativeBridge } from "../../services/index.js";
 import { useAppStore } from "../../store/app-store.js";
+import { selectionSessionErrorMessage } from "../../services/session-errors.js";
 import { SafeMarkdown } from "../markdown/SafeMarkdown.js";
 
 export const MacSelectionPanel: React.FC = () => {
@@ -56,7 +57,8 @@ export const MacSelectionPanel: React.FC = () => {
       setExpandedPreset(null);
       setConversationId(null);
       conversationOwner.current = null;
-      setSessionLoading(true);
+      const state = useAppStore.getState();
+      setSessionLoading(!state.user || !state.providersReady);
       void refreshSelectionSession().catch(() => undefined).finally(() => {
         if (selectionVersion.current === version) setSessionLoading(false);
       });
@@ -105,8 +107,8 @@ export const MacSelectionPanel: React.FC = () => {
     const version = selectionVersion.current;
     try {
       await refreshSelectionSession();
-    } catch {
-      useAppStore.getState().showToast("error", "无法同步主窗口登录状态，请稍后重试");
+    } catch (error) {
+      useAppStore.getState().showToast("error", selectionSessionErrorMessage(error));
       return;
     }
     if (selectionVersion.current !== version) return;
@@ -141,6 +143,7 @@ export const MacSelectionPanel: React.FC = () => {
       existingConversationId: nextConvId,
       onChunk: throttledResize,
       isCurrent: () => selectionVersion.current === version,
+      ...(state.user && state.deviceId ? { preparedSession: { userId: state.user.id, deviceId: state.deviceId } } : {}),
     });
     if (selectionVersion.current !== version) return;
     if (result) setConversationId(result.conversationId);

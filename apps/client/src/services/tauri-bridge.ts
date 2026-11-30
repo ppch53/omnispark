@@ -21,6 +21,7 @@ import {
   TAURI_EVENTS,
   TakePendingIntentsResponseSchema,
   type AndroidProcessTextEvent,
+  type AuthTokenResponse,
   type DismissAndroidSheetPayload,
   type ExpandSelectionWindowPayload,
   type ExpandSelectionWindowResponse,
@@ -146,15 +147,17 @@ export class NativeBridgeService {
     await this.credentialInitialization;
   }
 
-  async reloadSecureCredentials(expectedSession?: { userId: string; deviceId: string }): Promise<void> {
+  async reloadSecureCredentials(
+    expectedSession?: { userId: string; deviceId: string },
+    beforeReplace?: (tokens: AuthTokenResponse | null) => boolean,
+  ): Promise<void> {
     await this.initializeSecureCredentialStorage();
     await this.credentialBackend?.reload((entries) => {
-      if (!expectedSession) return true;
       const raw = entries.get("session:native_tokens");
-      if (!raw) return true;
-      const tokens = AuthTokenResponseSchema.parse(JSON.parse(raw));
+      const tokens = raw ? AuthTokenResponseSchema.parse(JSON.parse(raw)) : null;
       // Reject an account/device switch before replacing the view's cache.
-      return tokens.user.id === expectedSession.userId && tokens.deviceId === expectedSession.deviceId;
+      if (tokens && expectedSession && (tokens.user.id !== expectedSession.userId || tokens.deviceId !== expectedSession.deviceId)) return false;
+      return beforeReplace?.(tokens) ?? true;
     });
   }
 

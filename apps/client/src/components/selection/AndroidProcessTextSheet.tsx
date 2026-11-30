@@ -14,6 +14,9 @@ import { SafeMarkdown } from "../markdown/SafeMarkdown.js";
 
 export const AndroidProcessTextSheet: React.FC = () => {
   const activeAndroidProcessText = useAppStore((s) => s.activeAndroidProcessText);
+  const activeAndroidProcessTextId = useAppStore((s) => s.activeAndroidProcessTextId);
+  const providersReady = useAppStore((s) => s.providersReady);
+  const claimAutoRun = useAppStore((s) => s.claimAndroidProcessTextAutoRun);
   const preferences = useAppStore((s) => s.sync.preferences);
   const messagesByConversation = useAppStore((s) => s.sync.messagesByConversation);
   const streamingConversationId = useAppStore((s) => s.streamingConversationId);
@@ -37,21 +40,21 @@ export const AndroidProcessTextSheet: React.FC = () => {
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    if (!activeAndroidProcessText) return;
+    if (!activeAndroidProcessText || !activeAndroidProcessTextId || !providersReady) return;
     const initialPreset =
       presets.find((p) => p.id === activeAndroidProcessText.presetId) ??
       presets[0];
-    if (initialPreset) {
+    if (initialPreset && claimAutoRun(activeAndroidProcessTextId)) {
       setSelectedPresetId(initialPreset.id);
-      void triggerPresetRun(initialPreset);
+      void triggerPresetRun(initialPreset, true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeAndroidProcessText]);
+  }, [activeAndroidProcessText, activeAndroidProcessTextId, providersReady, claimAutoRun]);
 
-  const triggerPresetRun = async (preset: SelectionPreset) => {
+  const triggerPresetRun = async (preset: SelectionPreset, newIntent = false) => {
     if (!activeAndroidProcessText) return;
     setSelectedPresetId(preset.id);
-    const nextConvId = conversationId ?? `sel-pt-${crypto.randomUUID().slice(0, 10)}`;
+    const nextConvId = (!newIntent && conversationId) || `sel-pt-${crypto.randomUUID().slice(0, 10)}`;
     setConversationId(nextConvId);
 
     await runSelectionStream({
@@ -106,7 +109,7 @@ export const AndroidProcessTextSheet: React.FC = () => {
     >
       <section
         aria-label="Android 原生划词半屏卡片"
-        className="mx-auto w-full max-w-lg rounded-t-3xl border-t border-line bg-canvas-surface pb-[max(1rem,env(safe-area-inset-bottom))] shadow-floating"
+        className="mx-auto w-full max-w-lg rounded-t-3xl border-t border-line bg-canvas-surface shadow-floating"
       >
         {/* Drag Handle + Header */}
         <div className="flex flex-col items-center pt-2.5 pb-1">
@@ -119,6 +122,7 @@ export const AndroidProcessTextSheet: React.FC = () => {
               <button
                 key={preset.id}
                 type="button"
+                disabled={!providersReady}
                 onClick={() => void triggerPresetRun(preset)}
                 className={`inline-flex shrink-0 items-center gap-1 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
                   selectedPresetId === preset.id
@@ -167,7 +171,7 @@ export const AndroidProcessTextSheet: React.FC = () => {
         </div>
 
         {/* Bottom Actions: Copy + Write-Back (if readOnly === false) + Promote */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-4 pt-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-4 pt-3 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
           <div className="flex items-center gap-2">
             <button
               type="button"

@@ -54,6 +54,9 @@ export interface SecureCredentialBackend {
   clearPrefix(prefix: string): void;
   flush?(): Promise<void>;
   captureWrites?<T>(operation: () => T): CredentialWriteOperation<T>;
+  getPendingWriteRetryAt?(key: string): number | null;
+  retryPendingWrite?(key: string): Promise<void>;
+  subscribePendingWrites?(listener: (key: string) => void): () => void;
 }
 
 export interface CredentialWriteOperation<T> {
@@ -459,6 +462,20 @@ export const sessionStorageVault = {
     } else {
       activeSecureBackend.setItem(NATIVE_TOKENS_SLOT, JSON.stringify(tokens));
     }
+  },
+
+  getPendingNativeTokenWriteRetryAt(): number | null {
+    return activeSecureBackend.getPendingWriteRetryAt?.(NATIVE_TOKENS_SLOT) ?? null;
+  },
+
+  retryPendingNativeTokenWrite(): Promise<void> {
+    return activeSecureBackend.retryPendingWrite?.(NATIVE_TOKENS_SLOT) ?? Promise.resolve();
+  },
+
+  onNativeTokenWriteChange(listener: () => void): () => void {
+    return activeSecureBackend.subscribePendingWrites?.((key) => {
+      if (key === NATIVE_TOKENS_SLOT) listener();
+    }) ?? (() => undefined);
   },
 
   getWebSession(): WebSessionResponse | null {

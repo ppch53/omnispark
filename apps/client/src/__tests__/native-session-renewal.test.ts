@@ -85,7 +85,7 @@ describe("PR7 P1-2 main-window proactive renewal", () => {
     expect(f.refresh).toHaveBeenCalledTimes(2);
   });
 
-  it("uses the real adapter's terminal rejection to clear only tokens and stop renewal", async () => {
+  it("uses refresh_token_reused to purge the revoked device's keys and stop renewal", async () => {
     const f = await setup();
     f.entries["direct_key:user:provider"] = "retained-key";
     await flushSecureCredentialWrites(() => sessionStorageVault.setNativeTokens({ ...nativeTokens(), expiresAt: Date.now() + 60_000 }));
@@ -96,7 +96,37 @@ describe("PR7 P1-2 main-window proactive renewal", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(expired).toHaveBeenCalledTimes(1);
     expect(sessionStorageVault.getNativeTokens()).toBeNull();
-    expect(f.entries["direct_key:user:provider"]).toBe("retained-key");
+    expect(f.entries["direct_key:user:provider"]).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries persisting the newest rotated tokens after 30s, without another refresh request", async () => {
+    const f = await setup();
+    await flushSecureCredentialWrites(() => sessionStorageVault.setNativeTokens({ ...nativeTokens(), expiresAt: Date.now() + 60_000 }));
+    const invoke = f.invoke.getMockImplementation()!;
+    let failures = 2;
+    f.invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "secure_store_set" && failures-- > 0) throw Error("Keychain locked");
+      return invoke(cmd, args);
+    });
+    const fetchMock = vi.fn(async () => Response.json(nativeTokens("rotated")));
+    vi.stubGlobal("fetch", fetchMock);
+    stop = startNativeSessionRenewal(new RealBackendAdapter("https://app.example.com"), { isCurrent: () => true, onExpired: vi.fn() });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionStorageVault.getNativeTokens()?.refreshToken).toBe("refresh-token-rotated");
+    expect(JSON.parse(f.entries["session:native_tokens"]!).refreshToken).toBe("refresh-token-old");
+    const writes = f.invoke.mock.calls.filter(([cmd]) => cmd === "secure_store_set").length;
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(f.invoke.mock.calls.filter(([cmd]) => cmd === "secure_store_set")).toHaveLength(writes);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.invoke.mock.calls.filter(([cmd]) => cmd === "secure_store_set")).toHaveLength(writes + 1);
+    expect(JSON.parse(f.entries["session:native_tokens"]!).refreshToken).toBe("refresh-token-old");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(JSON.parse(f.entries["session:native_tokens"]!).refreshToken).toBe("refresh-token-rotated");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    stop();
     await vi.advanceTimersByTimeAsync(60 * 60_000);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });

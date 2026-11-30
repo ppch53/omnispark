@@ -53,14 +53,19 @@ describe("PR7 P1-3 refresh/storage failure recovery", () => {
     expect(f.invoke.mock.calls.some(([cmd]) => cmd.includes("remove") || cmd.includes("clear"))).toBe(false);
   });
 
-  it.each([[401, "unauthorized"], [401, "refresh_token_reused"], [403, "account_disabled"]] as const)("clears only session tokens for explicit refresh %s %s", async (status, code) => {
+  it.each([[401, "unauthorized"], [401, "refresh_token_reused"], [403, "account_disabled"]] as const)("applies the correct local cleanup for explicit refresh %s %s", async (status, code) => {
     const f = await setup();
     vi.stubGlobal("fetch", vi.fn(async (url: unknown) => String(url).endsWith("/api/auth/refresh")
       ? Response.json({ error: { code, message: "Login required", retryable: false } }, { status }) : unauthorized()));
     await expect(f.adapter.listProviders()).rejects.toMatchObject({ status, code });
     expect(f.entries["session:native_tokens"]).toBeUndefined();
-    expect(f.entries["direct_key:native-user:provider"]).toBe(directKey);
-    expect(sessionStorageVault.getSyncSnapshot(nativeUser.id)).toEqual({ pendingBatches: ["offline-edit"] });
+    if (code === "refresh_token_reused") {
+      expect(f.entries["direct_key:native-user:provider"]).toBeUndefined();
+      expect(sessionStorageVault.getSyncSnapshot(nativeUser.id)).toBeNull();
+    } else {
+      expect(f.entries["direct_key:native-user:provider"]).toBe(directKey);
+      expect(sessionStorageVault.getSyncSnapshot(nativeUser.id)).toEqual({ pendingBatches: ["offline-edit"] });
+    }
   });
 
   it("R3: isolates an unobserved earlier direct-key write failure from a successful rotation", async () => {
@@ -90,8 +95,11 @@ describe("PR7 P1-3 refresh/storage failure recovery", () => {
       if (cmd === "secure_store_set") throw Error("keychain unavailable");
       return impl(cmd, args);
     });
-    vi.stubGlobal("fetch", vi.fn(async (url: unknown) => String(url).endsWith("/refresh") ? Response.json(nativeTokens("rotated")) : unauthorized()));
-    await expect(f.adapter.listProviders()).rejects.toThrow(/安全存储/);
+    vi.stubGlobal("fetch", vi.fn(async (url: unknown, init?: RequestInit) => String(url).endsWith("/refresh")
+      ? Response.json(nativeTokens("rotated"))
+      : new Headers(init?.headers).get("Authorization") === "Bearer access-rotated" ? Response.json({ providers: [] }) : unauthorized()));
+    await expect(f.adapter.listProviders()).resolves.toEqual({ providers: [] });
+    expect(sessionStorageVault.getPendingNativeTokenWriteRetryAt()).not.toBeNull();
     expect(sessionStorageVault.getNativeTokens()?.refreshToken).toBe("refresh-token-rotated");
     expect(f.entries["direct_key:native-user:provider"]).toBe(directKey);
     expect(f.invoke.mock.calls.some(([cmd]) => cmd.includes("remove") || cmd.includes("clear"))).toBe(false);

@@ -102,7 +102,7 @@ const EmptyResponseSchema = z.unknown();
 function mainWindowRefreshRequired(): OmniSparkHttpError {
   return new OmniSparkHttpError(401, {
     code: "main_window_refresh_required",
-    message: "登录凭据已过期，请回到主窗口刷新登录后重试",
+    message: "请回到主窗口刷新登录状态",
     retryable: false,
   });
 }
@@ -541,7 +541,16 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
           if (targetGen !== this.authGeneration || targetSignal.aborted) {
             throw createStaleSessionError();
           }
-          await flushSecureCredentialWrites(() => sessionStorageVault.setNativeTokens(rotated));
+          try {
+            await flushSecureCredentialWrites(() => sessionStorageVault.setNativeTokens(rotated));
+          } catch (error) {
+            if (targetGen !== this.authGeneration || targetSignal.aborted) throw createStaleSessionError();
+            const latest = sessionStorageVault.getNativeTokens();
+            // The OS backend records a failed durable write. The validated
+            // rotated pair is still usable in memory, including during boot.
+            if (sessionStorageVault.getPendingNativeTokenWriteRetryAt() === null ||
+              latest?.refreshToken !== rotated.refreshToken || latest.accessToken !== rotated.accessToken) throw error;
+          }
           if (targetGen !== this.authGeneration || targetSignal.aborted) {
             throw createStaleSessionError();
           }
@@ -576,9 +585,13 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       } catch (error) {
         if (targetGen === this.authGeneration && !targetSignal.aborted &&
           !nativeBridge.isReadOnlyCredentialWindow() && isTerminalRefreshError(error)) {
-          // Keep per-user direct keys and offline queues on session expiry.
+          // Reuse revokes the entire device family, including when WS was offline.
+          // Ordinary session expiry still retains user-isolated keys/offline work.
           // Local tokens are invalidated synchronously even if OS removal fails.
-          await flushSecureCredentialWrites(() => sessionStorageVault.clearSessionTokens()).catch(() => undefined);
+          await flushSecureCredentialWrites(() => {
+            if (error.status === 401 && error.code === "refresh_token_reused") sessionStorageVault.purgeAllSessionData();
+            else sessionStorageVault.clearSessionTokens();
+          }).catch(() => undefined);
         }
         throw error;
       } finally {
@@ -1245,92 +1258,102 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     }
     const wsGen = this.authGeneration;
     let ws: WebSocket | null = null;
-    let pingTimer: ReturnType<typeof setInterval> | null = null;
+    let releaseSocket: (() => void) | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
     let attempt = 0;
+    let connectionSequence = 0;
 
     const isStale = () => disposed || wsGen !== this.authGeneration;
-
-    const clearTimers = () => {
-      if (pingTimer) {
-        clearInterval(pingTimer);
-        pingTimer = null;
-      }
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
+    const clearReconnect = () => {
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    };
+    const retireSocket = () => {
+      const release = releaseSocket;
+      releaseSocket = null;
+      ws = null;
+      release?.();
+    };
+    const dispose = () => {
+      disposed = true;
+      connectionSequence += 1;
+      clearReconnect();
+      retireSocket();
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
     };
 
     const connectOnce = async () => {
       if (isStale()) return;
+      const sequence = ++connectionSequence;
+      clearReconnect();
+      // Detach callbacks and timers before closing a previous CONNECTING socket.
+      retireSocket();
+      const isCurrentAttempt = () => !isStale() && sequence === connectionSequence;
       callbacks.onStatusChange?.("connecting");
+      if (!isCurrentAttempt()) return;
 
       let authFrame: z.infer<typeof WsClientFrameSchema>;
       try {
         const nativeTokens = sessionStorageVault.getNativeTokens();
         if (nativeTokens?.accessToken) {
-          authFrame = WsClientFrameSchema.parse({
-            type: "auth",
-            token: nativeTokens.accessToken,
-          });
+          authFrame = WsClientFrameSchema.parse({ type: "auth", token: nativeTokens.accessToken });
         } else {
           const ticketRes = await this.requestJson(
-            "POST",
-            "/api/auth/ws-ticket",
-            WsTicketResponseSchema,
-            undefined,
-            true,
-            wsGen,
+            "POST", "/api/auth/ws-ticket", WsTicketResponseSchema, undefined, true, wsGen,
           );
-          if (isStale()) return;
-          authFrame = WsClientFrameSchema.parse({
-            type: "auth",
-            ticket: ticketRes.ticket,
-          });
+          if (!isCurrentAttempt()) return;
+          authFrame = WsClientFrameSchema.parse({ type: "auth", ticket: ticketRes.ticket });
         }
       } catch {
-        if (!isStale()) {
-          scheduleReconnect();
-        }
+        if (isCurrentAttempt()) scheduleReconnect();
         return;
       }
 
-      if (isStale()) return;
-      ws = new WebSocket(this.resolveWsUrl());
-
+      if (!isCurrentAttempt()) return;
+      const socket = new WebSocket(this.resolveWsUrl());
+      ws = socket;
+      const isCurrentSocket = () => isCurrentAttempt() && ws === socket;
+      let pingTimer: ReturnType<typeof setInterval> | null = null;
       const authDeadline = setTimeout(() => {
-        ws?.close();
+        if (isCurrentSocket()) socket.close();
       }, WS_HEARTBEAT_MS.AUTH_TIMEOUT);
+      const clearSocketTimers = () => {
+        clearTimeout(authDeadline);
+        if (pingTimer !== null) clearInterval(pingTimer);
+        pingTimer = null;
+      };
+      releaseSocket = () => {
+        clearSocketTimers();
+        socket.onopen = null;
+        socket.onmessage = null;
+        socket.onclose = null;
+        socket.onerror = null;
+        socket.close();
+      };
 
-      ws.onopen = () => {
-        if (isStale()) {
-          ws?.close();
+      socket.onopen = () => {
+        if (!isCurrentSocket() || socket.readyState !== WebSocket.OPEN) {
+          socket.close();
           return;
         }
-        ws?.send(JSON.stringify(authFrame));
+        socket.send(JSON.stringify(authFrame));
         pingTimer = setInterval(() => {
-          if (isStale()) {
-            clearTimers();
-            ws?.close();
+          if (!isCurrentSocket()) {
+            clearSocketTimers();
+            socket.close();
             return;
           }
-          if (ws?.readyState === WebSocket.OPEN) {
-            const ping = WsClientFrameSchema.parse({
-              type: "ping",
-              ts: Date.now(),
-            });
-            ws.send(JSON.stringify(ping));
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify(WsClientFrameSchema.parse({ type: "ping", ts: Date.now() })));
           }
         }, WS_HEARTBEAT_MS.CLIENT_PING_INTERVAL);
       };
 
-      ws.onmessage = (ev) => {
-        if (isStale()) return;
+      socket.onmessage = (ev) => {
+        if (!isCurrentSocket()) return;
         try {
-          const raw: unknown = JSON.parse(String(ev.data));
-          const frame = WsServerFrameSchema.parse(raw);
+          const frame = WsServerFrameSchema.parse(JSON.parse(String(ev.data)));
           if (frame.type === "auth:ok") {
             clearTimeout(authDeadline);
             attempt = 0;
@@ -1338,83 +1361,59 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
           } else if (frame.type === "auth:error") {
             clearTimeout(authDeadline);
             if (frame.reason === "revoked") {
-              disposed = true;
+              dispose();
               callbacks.onStatusChange?.("revoked");
-              ws?.close();
               return;
             }
           }
           callbacks.onFrame(frame);
         } catch {
-          // Ignore malformed frame
+          // Ignore malformed frame.
         }
       };
 
-      ws.onclose = (ev) => {
-        clearTimeout(authDeadline);
-        clearTimers();
-        if (isStale()) return;
-        if (ev.code === WS_CLOSE_CODES.REVOKED) {
-          disposed = true;
-          callbacks.onStatusChange?.("revoked");
-          return;
-        }
-        if (ev.code === WS_CLOSE_CODES.REPLACED) {
-          disposed = true;
-          callbacks.onStatusChange?.("disconnected");
+      socket.onclose = (ev) => {
+        clearSocketTimers();
+        if (!isCurrentSocket()) return;
+        retireSocket();
+        if (ev.code === WS_CLOSE_CODES.REVOKED || ev.code === WS_CLOSE_CODES.REPLACED) {
+          dispose();
+          callbacks.onStatusChange?.(ev.code === WS_CLOSE_CODES.REVOKED ? "revoked" : "disconnected");
           return;
         }
         callbacks.onStatusChange?.("disconnected");
         scheduleReconnect();
       };
 
-      ws.onerror = () => {
-        ws?.close();
+      socket.onerror = () => {
+        if (isCurrentSocket()) socket.close();
       };
     };
 
     const scheduleReconnect = () => {
       if (isStale()) return;
+      clearReconnect();
       const delay = Math.min(15_000, 1000 * 2 ** Math.min(attempt, 4));
       attempt += 1;
-      reconnectTimer = setTimeout(() => {
-        void connectOnce();
-      }, delay);
+      reconnectTimer = setTimeout(() => { void connectOnce(); }, delay);
     };
 
     const onVisibility = () => {
-      if (
-        !isStale() &&
-        typeof document !== "undefined" &&
-        document.visibilityState === "visible" &&
-        (!ws || ws.readyState !== WebSocket.OPEN)
-      ) {
-        clearTimers();
+      if (!isStale() && typeof document !== "undefined" && document.visibilityState === "visible" &&
+        (!ws || ws.readyState !== WebSocket.OPEN)) {
         void connectOnce();
       }
     };
-
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibility);
-    }
-
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
     void connectOnce();
 
     return {
       sendAck(cursor: number) {
         if (!isStale() && ws?.readyState === WebSocket.OPEN) {
-          const ack = WsClientFrameSchema.parse({ type: "sync:ack", cursor });
-          ws.send(JSON.stringify(ack));
+          ws.send(JSON.stringify(WsClientFrameSchema.parse({ type: "sync:ack", cursor })));
         }
       },
-      disconnect() {
-        disposed = true;
-        clearTimers();
-        if (typeof document !== "undefined") {
-          document.removeEventListener("visibilitychange", onVisibility);
-        }
-        ws?.close();
-      },
+      disconnect: dispose,
     };
   }
 }

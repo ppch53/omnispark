@@ -25,6 +25,7 @@ export function startNativeSessionRenewal(
     disposed = true;
     clearTimeout(timer);
     clearInterval(wakeCheck);
+    unlistenTokenWrites();
     document.removeEventListener("visibilitychange", onVisibility);
     window.removeEventListener("focus", onResume);
     window.removeEventListener("pageshow", onResume);
@@ -43,14 +44,21 @@ export function startNativeSessionRenewal(
       return;
     }
     const now = Date.now();
-    const due = Math.max(tokens.expiresAt - NATIVE_RENEWAL_MARGIN_MS, retryAt);
+    const pendingWriteAt = sessionStorageVault.getPendingNativeTokenWriteRetryAt();
+    const due = pendingWriteAt ?? Math.max(tokens.expiresAt - NATIVE_RENEWAL_MARGIN_MS, retryAt);
     if (due > now) {
       schedule(due - now);
       return;
     }
     refreshing = true;
     try {
-      await adapter.refreshSession();
+      if (pendingWriteAt !== null) {
+        // Rotation already consumed the old refresh token. Persist the current
+        // in-memory pair before making another request that could rotate it.
+        await sessionStorageVault.retryPendingNativeTokenWrite();
+      } else {
+        await adapter.refreshSession();
+      }
       retryAt = 0;
     } catch (error) {
       if (disposed || !options.isCurrent()) return;
@@ -66,7 +74,8 @@ export function startNativeSessionRenewal(
     }
     if (!disposed && options.isCurrent()) {
       const latest = sessionStorageVault.getNativeTokens();
-      schedule(Math.max(RETRY_MS, Math.max(retryAt, (latest?.expiresAt ?? Date.now()) - NATIVE_RENEWAL_MARGIN_MS) - Date.now()));
+      const nextDue = sessionStorageVault.getPendingNativeTokenWriteRetryAt() ?? Math.max(retryAt, (latest?.expiresAt ?? Date.now()) - NATIVE_RENEWAL_MARGIN_MS);
+      schedule(Math.max(RETRY_MS, nextDue - Date.now()));
     }
   };
   const onResume = () => { void check(); };
@@ -75,6 +84,8 @@ export function startNativeSessionRenewal(
   };
   // Catch wall-clock jumps and system wake even when WebView visibility stays unchanged.
   const wakeCheck = setInterval(onResume, 60_000);
+  // Also catch rotations initiated by ordinary HTTP/SSE requests or boot.
+  const unlistenTokenWrites = sessionStorageVault.onNativeTokenWriteChange(onResume);
   document.addEventListener("visibilitychange", onVisibility);
   window.addEventListener("focus", onResume);
   window.addEventListener("pageshow", onResume);
