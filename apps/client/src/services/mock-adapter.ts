@@ -825,6 +825,14 @@ export class MockBackendAdapter implements OmniSparkBackendAdapter {
   /* ======================== 6-Digit Device Pairing ======================== */
 
   async startDeviceCode(req: DeviceCodeStartRequest): Promise<DeviceCodeStartResponse> {
+    if (req.platform === "web") {
+      throw new OmniSparkHttpError(400, {
+        code: "invalid_request",
+        message: "Web 端不支持发起 6 位设备配对码，请使用 OAuth 或 Access Key 登录",
+        retryable: false,
+        details: { reason: "web_pairing_start_unsupported" },
+      });
+    }
     const userCode = randomUserCode();
     const deviceCode = `mock_dc_${crypto.randomUUID().replace(/-/g, "")}_${crypto.randomUUID().replace(/-/g, "")}`;
     const now = Date.now();
@@ -1891,7 +1899,7 @@ export class MockBackendAdapter implements OmniSparkBackendAdapter {
     return { user: structuredClone(user), accessKeyOnce };
   }
 
-  async setMemberDisabled(userId: string, disabled: boolean): Promise<User> {
+  async setMemberDisabled(userId: string, disabled: boolean): Promise<void> {
     this.requireAdmin();
     const user = this.users.get(userId);
     if (!user || user.role === "admin") {
@@ -1902,16 +1910,17 @@ export class MockBackendAdapter implements OmniSparkBackendAdapter {
       });
     }
     user.disabled = disabled;
-    return structuredClone(user);
   }
 
   async triggerBackup(): Promise<BackupResult> {
     this.requireAdmin();
     await sleep(240);
-    const ts = new Date().toISOString().replace(/[:.]/g, "-");
+    const ts = new Date().toISOString().replace(/[-:]/g, "").replace(/\..+/, "").replace("T", "");
+    const key = `backups/omnispark-${ts}.db.gz.enc`;
     return {
-      ok: true,
-      snapshotKey: `r2://omnispark-backups/sqlite-${ts}.sqlite.gz.enc`,
+      key,
+      snapshotKey: key,
+      sizeBytes: 18_432,
       createdAt: Date.now(),
     };
   }

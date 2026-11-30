@@ -28,6 +28,7 @@ export const AuthScreen: React.FC = () => {
   const capabilities = useAppStore((s) => s.capabilities);
 
   const adapter = getActiveBackendAdapter();
+  const allowDeviceCodeLogin = capabilities.platform !== "web";
   const [tab, setTab] = useState<AuthTab>("oauth");
   const [inviteCode, setInviteCode] = useState("");
   const [accessKey, setAccessKey] = useState("");
@@ -37,7 +38,7 @@ export const AuthScreen: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  // 6-digit device code state
+  // 6-digit device code state (native platforms only — API.md §4 & §8)
   const [pairSession, setPairSession] = useState<{
     deviceCode: string;
     userCode: string;
@@ -48,6 +49,12 @@ export const AuthScreen: React.FC = () => {
   } | null>(null);
   const [nowTick, setNowTick] = useState(Date.now());
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (!allowDeviceCodeLogin && tab === "device_code") {
+      setTab("oauth");
+    }
+  }, [allowDeviceCodeLogin, tab]);
 
   useEffect(() => {
     const t = setInterval(() => setNowTick(Date.now()), 1000);
@@ -74,6 +81,10 @@ export const AuthScreen: React.FC = () => {
   };
 
   const startDevicePairing = async () => {
+    if (!allowDeviceCodeLogin) {
+      setErrorBanner("Web 端不支持发起 6 位设备配对码，请使用 OAuth 或 Access Key 登录");
+      return;
+    }
     if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
     setErrorBanner(null);
     setSubmitting(true);
@@ -156,11 +167,11 @@ export const AuthScreen: React.FC = () => {
           </p>
         </header>
 
-        {/* Segmented Auth Mode Tabs */}
+        {/* Segmented Auth Mode Tabs (6-digit device pairing start is native-only per API.md §4 & §8) */}
         <div
           role="tablist"
           aria-label="登录方式"
-          className="mb-5 grid grid-cols-3 gap-1 rounded-xl bg-canvas-subtle p-1 text-xs font-medium"
+          className={`mb-5 grid ${allowDeviceCodeLogin ? "grid-cols-3" : "grid-cols-2"} gap-1 rounded-xl bg-canvas-subtle p-1 text-xs font-medium`}
         >
           <button
             id="auth-tab-oauth"
@@ -196,23 +207,25 @@ export const AuthScreen: React.FC = () => {
           >
             Access Key
           </button>
-          <button
-            id="auth-tab-device"
-            type="button"
-            role="tab"
-            aria-selected={tab === "device_code"}
-            onClick={() => {
-              setTab("device_code");
-              setErrorBanner(null);
-            }}
-            className={`rounded-lg py-2 transition-all ${
-              tab === "device_code"
-                ? "bg-canvas-surface text-ink shadow-sm"
-                : "text-ink-secondary hover:text-ink"
-            }`}
-          >
-            6位配对码
-          </button>
+          {allowDeviceCodeLogin ? (
+            <button
+              id="auth-tab-device"
+              type="button"
+              role="tab"
+              aria-selected={tab === "device_code"}
+              onClick={() => {
+                setTab("device_code");
+                setErrorBanner(null);
+              }}
+              className={`rounded-lg py-2 transition-all ${
+                tab === "device_code"
+                  ? "bg-canvas-surface text-ink shadow-sm"
+                  : "text-ink-secondary hover:text-ink"
+              }`}
+            >
+              6位配对码
+            </button>
+          ) : null}
         </div>
 
         {errorBanner ? (
@@ -321,7 +334,7 @@ export const AuthScreen: React.FC = () => {
           </form>
         ) : null}
 
-        {tab === "device_code" ? (
+        {allowDeviceCodeLogin && tab === "device_code" ? (
           <div className="space-y-4">
             {!pairSession ? (
               <>

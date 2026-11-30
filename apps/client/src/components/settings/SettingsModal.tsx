@@ -1442,7 +1442,8 @@ const AdminConsoleSection: React.FC = () => {
             setBackupBusy(true);
             try {
               const res = await adapter.triggerBackup();
-              showToast("success", `R2 快照备份已完成：${res.snapshotKey}`);
+              const kb = (res.sizeBytes / 1024).toFixed(1);
+              showToast("success", `R2 快照备份已完成：${res.key}（${kb} KiB）`);
             } catch (err) {
               showToast("error", err instanceof Error ? err.message : "备份触发失败");
             } finally {

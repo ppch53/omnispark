@@ -93,7 +93,26 @@ import {
   type SessionEstablishResult,
 } from "./types.js";
 
-const CSRF_HEADER = "X-OmniSpark-CSRF";
+const CSRF_COOKIE_NAME = "os_csrf";
+const CSRF_HEADER = "X-CSRF-Token";
+const EmptyResponseSchema = z.unknown();
+
+/**
+ * Reads a non-HttpOnly cookie (such as `os_csrf`) from `document.cookie` for
+ * double-submit CSRF verification per `apps/server/API.md` §2.
+ */
+function readBrowserCookie(name: string): string | null {
+  if (typeof document === "undefined" || !document.cookie) return null;
+  for (const part of document.cookie.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() === name) {
+      const value = part.slice(eq + 1).trim();
+      return value.length > 0 ? value : null;
+    }
+  }
+  return null;
+}
 
 function createStaleSessionError(): OmniSparkHttpError {
   return new OmniSparkHttpError(499, {
@@ -199,9 +218,12 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     const nativeTokens = sessionStorageVault.getNativeTokens();
     if (nativeTokens?.accessToken) {
       headers.Authorization = `Bearer ${nativeTokens.accessToken}`;
-    } else if (method !== "GET" && method !== "HEAD") {
-      // CONTRACT §2.4: Web Cookie mutating endpoints require anti-CSRF custom header
-      headers[CSRF_HEADER] = "1";
+    } else if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+      // API.md §2: Web Cookie mutating endpoints require double-submit X-CSRF-Token == os_csrf cookie
+      const csrfToken = readBrowserCookie(CSRF_COOKIE_NAME);
+      if (csrfToken) {
+        headers[CSRF_HEADER] = csrfToken;
+      }
     }
     return headers;
   }
@@ -514,12 +536,15 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
    * and wipes local session storage synchronously BEFORE queuing `/api/auth/logout` on the serialized
    * auth transition queue — guarantees a slow logout can NEVER clobber a newly logged-in session or
    * reorder Web Cookie `Set-Cookie` headers!
+   *
+   * Per `apps/server/API.md` §2: Web `POST /api/auth/logout` requires a live `os_at` cookie —
+   * if it returns 401, refreshes via `POST /api/auth/web/refresh` (with `X-CSRF-Token`) and retries
+   * logout with the rotated `os_csrf` token before any subsequent queued login can execute.
    */
   async logout(): Promise<void> {
     const capturedUseOmit = Boolean(sessionStorageVault.getNativeTokens());
     const capturedHeaders: Record<string, string> = {
       Accept: "application/json",
-      "Content-Type": "application/json",
       ...this.buildAuthHeaders("POST"),
     };
 
@@ -529,12 +554,43 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
 
     await this.enqueueAuthTransition(async () => {
       try {
-        await fetch(this.resolveUrl("/api/auth/logout"), {
+        const resp = await fetch(this.resolveUrl("/api/auth/logout"), {
           method: "POST",
           headers: capturedHeaders,
           credentials: capturedUseOmit ? "omit" : "include",
-          body: "{}",
         });
+        if (!capturedUseOmit && resp.status === 401) {
+          const refreshCsrf =
+            readBrowserCookie(CSRF_COOKIE_NAME) ?? capturedHeaders[CSRF_HEADER];
+          const refreshHeaders: Record<string, string> = {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+          };
+          if (refreshCsrf) {
+            refreshHeaders[CSRF_HEADER] = refreshCsrf;
+          }
+          const refreshResp = await fetch(this.resolveUrl("/api/auth/web/refresh"), {
+            method: "POST",
+            headers: refreshHeaders,
+            credentials: "include",
+            body: "{}",
+          });
+          if (refreshResp.ok) {
+            const rotatedCsrf =
+              readBrowserCookie(CSRF_COOKIE_NAME) ?? refreshCsrf;
+            const retryHeaders: Record<string, string> = {
+              Accept: "application/json",
+            };
+            if (rotatedCsrf) {
+              retryHeaders[CSRF_HEADER] = rotatedCsrf;
+            }
+            await fetch(this.resolveUrl("/api/auth/logout"), {
+              method: "POST",
+              headers: retryHeaders,
+              credentials: "include",
+            });
+          }
+        }
       } catch {
         // Local wipe already succeeded synchronously
       }
@@ -554,19 +610,26 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     await this.requestJson(
       "DELETE",
       `/api/auth/devices/${encodeURIComponent(deviceId)}`,
-      z.object({ ok: z.boolean().optional() }),
-      {},
+      EmptyResponseSchema,
     );
   }
 
   async createWsTicket(): Promise<WsTicketResponse> {
-    return this.requestJson("POST", "/api/auth/ws-ticket", WsTicketResponseSchema, {});
+    return this.requestJson("POST", "/api/auth/ws-ticket", WsTicketResponseSchema);
   }
 
   /* ======================== 6-Digit Device Pairing ======================== */
 
   async startDeviceCode(req: DeviceCodeStartRequest): Promise<DeviceCodeStartResponse> {
     const valid = DeviceCodeStartRequestSchema.parse(req);
+    if (valid.platform === "web") {
+      throw new OmniSparkHttpError(400, {
+        code: "invalid_request",
+        message: "Web 端不支持发起 6 位设备配对码，请使用 OAuth 或 Access Key 登录",
+        retryable: false,
+        details: { reason: "web_pairing_start_unsupported" },
+      });
+    }
     return this.requestJson(
       "POST",
       "/api/auth/device/start",
@@ -608,7 +671,7 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     await this.requestJson(
       "POST",
       "/api/auth/device/decision",
-      z.object({ ok: z.boolean().optional() }),
+      z.object({ status: z.enum(["approved", "denied"]) }),
       valid,
     );
   }
@@ -621,22 +684,30 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
 
   async upsertProvider(req: UpsertProviderRequest): Promise<OwnProviderView> {
     // Enforce CONTRACT §1.2 & §3.1: direct-mode requests NEVER carry apiKey!
+    // Per API.md §4 & §8: POST /api/providers creates (201), PUT /api/providers/:id updates (200);
+    // both return unwrapped OwnProviderView.
     const valid = UpsertProviderRequestSchema.parse(req);
-    const res = await this.requestJson(
+    if (valid.id) {
+      return this.requestJson(
+        "PUT",
+        `/api/providers/${encodeURIComponent(valid.id)}`,
+        OwnProviderViewSchema,
+        valid,
+      );
+    }
+    return this.requestJson(
       "POST",
       "/api/providers",
-      z.object({ provider: OwnProviderViewSchema }).or(OwnProviderViewSchema),
+      OwnProviderViewSchema,
       valid,
     );
-    return "provider" in res ? res.provider : res;
   }
 
   async deleteProvider(providerId: string): Promise<void> {
     await this.requestJson(
       "DELETE",
       `/api/providers/${encodeURIComponent(providerId)}`,
-      z.object({ ok: z.boolean().optional() }),
-      {},
+      EmptyResponseSchema,
     );
   }
 
@@ -645,7 +716,6 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       "POST",
       `/api/providers/${encodeURIComponent(providerId)}/test`,
       TestProviderResponseSchema,
-      {},
     );
   }
 
@@ -683,22 +753,51 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
         return;
       }
 
-      const hadNativeTokens = Boolean(sessionStorageVault.getNativeTokens());
-      const resp = await fetch(this.resolveUrl("/api/proxy/chat/completions"), {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "text/event-stream",
-          ...this.buildAuthHeaders("POST"),
-        },
-        credentials: hadNativeTokens ? "omit" : "include",
-        body: JSON.stringify(validReq),
-        signal: combined.signal,
-      });
+      const executeProxyFetch = () => {
+        const hadNativeTokens = Boolean(sessionStorageVault.getNativeTokens());
+        return fetch(this.resolveUrl("/api/proxy/chat/completions"), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+            ...this.buildAuthHeaders("POST"),
+          },
+          credentials: hadNativeTokens ? "omit" : "include",
+          body: JSON.stringify(validReq),
+          signal: combined.signal,
+        });
+      };
+
+      let resp = await executeProxyFetch();
 
       if (reqGen !== this.authGeneration || combined.signal.aborted) {
         yield { type: "done", finishReason: "aborted" };
         return;
+      }
+
+      if (resp.status === 401) {
+        let refreshed = false;
+        try {
+          await this.refreshSession(reqGen);
+          refreshed = true;
+        } catch {
+          if (reqGen !== this.authGeneration || combined.signal.aborted) {
+            yield { type: "done", finishReason: "aborted" };
+            return;
+          }
+          sessionStorageVault.purgeAllSessionData();
+        }
+        if (reqGen !== this.authGeneration || combined.signal.aborted) {
+          yield { type: "done", finishReason: "aborted" };
+          return;
+        }
+        if (refreshed) {
+          resp = await executeProxyFetch();
+          if (reqGen !== this.authGeneration || combined.signal.aborted) {
+            yield { type: "done", finishReason: "aborted" };
+            return;
+          }
+        }
       }
 
       if (!resp.ok || !resp.body) {
@@ -763,7 +862,6 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       "POST",
       `/api/selections/${encodeURIComponent(conversationId)}/promote`,
       PromoteSelectionResponseSchema,
-      {},
     );
   }
 
@@ -829,28 +927,26 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
 
   async createInvite(req: CreateInviteRequest): Promise<InviteView> {
     const valid = CreateInviteRequestSchema.parse(req);
-    const res = await this.requestJson(
+    return this.requestJson(
       "POST",
       "/api/admin/invites",
-      z.object({ invite: InviteViewSchema }).or(InviteViewSchema),
+      InviteViewSchema,
       valid,
     );
-    return "invite" in res ? res.invite : res;
   }
 
   async revokeInvite(inviteId: string): Promise<void> {
     await this.requestJson(
       "DELETE",
       `/api/admin/invites/${encodeURIComponent(inviteId)}`,
-      z.object({ ok: z.boolean().optional() }),
-      {},
+      EmptyResponseSchema,
     );
   }
 
   async listMembers(): Promise<User[]> {
     const res = await this.requestJson(
       "GET",
-      "/api/admin/members",
+      "/api/admin/users",
       z.object({ users: z.array(UserSchema) }),
     );
     return res.users;
@@ -871,33 +967,35 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
   async rotateMemberKey(userId: string): Promise<MemberAccessKeyCreatedResponse> {
     return this.requestJson(
       "POST",
-      `/api/admin/members/${encodeURIComponent(userId)}/rotate-key`,
+      `/api/admin/users/${encodeURIComponent(userId)}/access-key`,
       MemberAccessKeyCreatedResponseSchema,
-      {},
     );
   }
 
-  async setMemberDisabled(userId: string, disabled: boolean): Promise<User> {
-    const res = await this.requestJson(
-      "PATCH",
-      `/api/admin/members/${encodeURIComponent(userId)}`,
-      z.object({ user: UserSchema }).or(UserSchema),
-      { disabled },
+  async setMemberDisabled(userId: string, disabled: boolean): Promise<void> {
+    await this.requestJson(
+      "POST",
+      `/api/admin/users/${encodeURIComponent(userId)}/${disabled ? "disable" : "enable"}`,
+      EmptyResponseSchema,
     );
-    return "user" in res ? res.user : res;
   }
 
   async triggerBackup(): Promise<BackupResult> {
-    return this.requestJson(
+    const res = await this.requestJson(
       "POST",
-      "/api/admin/backup",
+      "/api/admin/backup/r2",
       z.object({
-        ok: z.boolean(),
-        snapshotKey: z.string().default("r2://backups/manual-snapshot.enc.gz"),
+        key: z.string().min(1),
+        sizeBytes: z.number().int().nonnegative(),
         createdAt: z.number().int().nonnegative(),
       }),
-      {},
     );
+    return {
+      key: res.key,
+      snapshotKey: res.key,
+      sizeBytes: res.sizeBytes,
+      createdAt: res.createdAt,
+    };
   }
 
   /* ======================== Realtime WebSocket (CONTRACT §4.3) ======================== */
@@ -940,7 +1038,7 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
             "POST",
             "/api/auth/ws-ticket",
             WsTicketResponseSchema,
-            {},
+            undefined,
             true,
             wsGen,
           );
