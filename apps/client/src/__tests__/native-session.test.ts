@@ -54,7 +54,8 @@ describe("M3 refresh ownership", () => {
 
   it("reloads selection credentials once for concurrent JSON 401s and never rotates or writes", async () => {
     const f = await setup();
-    sessionStorageVault.setSyncSnapshot(nativeUser.id, { offline: "keep" });
+    const mainCache = JSON.stringify({ ownerUserId: nativeUser.id, snapshot: { offline: "keep" } });
+    localStorage.setItem(`omnispark.sync_cache.v2.${nativeUser.id}`, mainCache);
     f.entries["session:native_tokens"] = JSON.stringify(nativeTokens("new"));
     const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) =>
       new Headers(init?.headers).get("Authorization") === "Bearer access-new"
@@ -63,19 +64,22 @@ describe("M3 refresh ownership", () => {
     await Promise.all([f.adapter.listProviders(), f.adapter.listProviders()]);
     expect(fetchMock).toHaveBeenCalledTimes(4);
     expect(f.invoke.mock.calls.map(([cmd]) => cmd)).toEqual(["secure_store_load", "secure_store_load"]);
-    expect(sessionStorageVault.getSyncSnapshot(nativeUser.id)).toEqual({ offline: "keep" });
+    expect(localStorage.getItem(`omnispark.sync_cache.v2.${nativeUser.id}`)).toBe(mainCache);
+    expect(sessionStorageVault.getSyncSnapshot(nativeUser.id)).toBeNull();
     expect(fetchMock.mock.calls.every(([url]) => !String(url).includes("/refresh"))).toBe(true);
   });
 
   it("stops after one selection retry, prompts main and preserves the shared vault/offline queue", async () => {
     const f = await setup();
-    sessionStorageVault.setSyncSnapshot(nativeUser.id, { offline: "keep" });
+    const mainCache = JSON.stringify({ ownerUserId: nativeUser.id, snapshot: { offline: "keep" } });
+    localStorage.setItem(`omnispark.sync_cache.v2.${nativeUser.id}`, mainCache);
     const fetchMock = vi.fn(async () => unauthorized());
     vi.stubGlobal("fetch", fetchMock);
     await expect(f.adapter.listProviders()).rejects.toMatchObject({ code: "main_window_refresh_required", message: expect.stringContaining("主窗口") });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(f.invoke.mock.calls).toHaveLength(2);
-    expect(sessionStorageVault.getSyncSnapshot(nativeUser.id)).toEqual({ offline: "keep" });
+    expect(localStorage.getItem(`omnispark.sync_cache.v2.${nativeUser.id}`)).toBe(mainCache);
+    expect(sessionStorageVault.getSyncSnapshot(nativeUser.id)).toBeNull();
     expect(JSON.parse(f.entries["session:native_tokens"]!).refreshToken).toBe("refresh-token-old");
   });
 

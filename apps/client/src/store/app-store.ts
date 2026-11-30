@@ -28,6 +28,7 @@ import {
   resolveAllowedAttachmentFile,
 } from "../lib/attachments.js";
 import {
+  captureSecureCredentialWrites,
   flushSecureCredentialWrites,
   generatePkcePair,
   isAuthorizedWebDirectOrigin,
@@ -51,6 +52,7 @@ import {
   type RealtimeConnectionHandle,
   type SyncStateSnapshot,
 } from "../services/index.js";
+import { startNativeSessionRenewal } from "../services/native-session-renewal.js";
 
 export interface UploadingAttachmentChip {
   tempId: string;
@@ -142,7 +144,9 @@ export interface AppStoreState {
     sourceApp: string | null;
     existingConversationId?: string | null;
     onChunk?: () => void;
+    isCurrent?: () => boolean;
   }): Promise<{ conversationId: string; replyMarkdown: string } | null>;
+  refreshSelectionSession(): Promise<void>;
 
   promoteSelectionConversation(
     conversationId: string,
@@ -165,6 +169,9 @@ let macPermUnlisten: (() => void) | null = null;
 let currentAdapter: OmniSparkBackendAdapter = backendAdapter;
 let sessionGeneration = 0;
 let oauthAttempt = 0;
+let stopNativeRenewal: (() => void) | null = null;
+let selectionSessionUnlisten: (() => void) | null = null;
+let selectionSessionRefresh: Promise<void> | null = null;
 
 const DEFAULT_CAPABILITIES: PlatformCapabilities = {
   platform: "web",
@@ -180,6 +187,26 @@ const DEFAULT_CAPABILITIES: PlatformCapabilities = {
 export const useAppStore = create<AppStoreState>((set, get) => {
   const isSessionCurrent = (expectedGen: number, expectedUserId: string): boolean =>
     expectedGen === sessionGeneration && get().user?.id === expectedUserId;
+
+  // Forget a view without revoking main's device or erasing user keys/offline work.
+  const clearSessionView = () => {
+    sessionGeneration += 1;
+    currentAdapter.advanceSessionGeneration();
+    stopNativeRenewal?.();
+    stopNativeRenewal = null;
+    get().streamingAbort?.abort();
+    activeWsHandle?.disconnect();
+    activeWsHandle = null;
+    activeSyncEngine?.dispose();
+    activeSyncEngine = null;
+    set({
+      user: null, deviceId: null, providers: [], selectedProviderId: null,
+      selectedModelId: null, activeConversationId: null, composerQuote: null,
+      composerAttachments: [], streamingAbort: null, streamingConversationId: null,
+      wsStatus: "disconnected", sync: createInitialSyncSnapshot(),
+      authLoading: false, booted: true,
+    });
+  };
 
   return {
   booted: false,
@@ -228,6 +255,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     }
 
     const bootGen = ++sessionGeneration;
+    stopNativeRenewal?.();
+    stopNativeRenewal = null;
+    selectionSessionRefresh = null;
+    selectionSessionUnlisten?.();
+    selectionSessionUnlisten = null;
+    intentUnlisten?.();
+    macPermUnlisten?.();
     currentAdapter.advanceSessionGeneration();
     get().streamingAbort?.abort();
     activeWsHandle?.disconnect();
@@ -276,6 +310,14 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     }
     if (sessionGeneration !== bootGen) return;
 
+    if (nativeBridge.isReadOnlyCredentialWindow() && !currentAdapter.isMock) {
+      selectionSessionUnlisten = nativeBridge.onMacSelectionToolbarShow(() => {
+        void get().refreshSelectionSession().catch(() => {
+          get().showToast("error", "无法同步主窗口登录状态，请稍后重试");
+        });
+      });
+    }
+
     // Subscribe to unified native intent queue (`native://intent-queued`)
     intentUnlisten?.();
     const consumeIntents = async () => {
@@ -302,7 +344,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             );
             continue;
           }
-          const matchedLegA = legAOAuthVault.consumeMatching(intent.payload.state);
+          const callbackState = intent.payload.state;
+          const consumed = captureSecureCredentialWrites(() => legAOAuthVault.consumeMatching(callbackState));
+          const matchedLegA = consumed.value;
           if (!matchedLegA) {
             // CONTRACT §2.2: MUST reject callback when local initiated state does not match!
             get().showToast("error", "OAuth 回调安全校验未通过（State 不匹配或已超时）");
@@ -310,7 +354,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           }
           const oauthGen = sessionGeneration;
           try {
-            await flushSecureCredentialWrites();
+            await consumed.completion;
             if (sessionGeneration !== oauthGen) continue;
             const res = await currentAdapter.exchangeAppOAuth({
               code: intent.payload.code,
@@ -342,7 +386,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     });
 
     try {
-      const me = await currentAdapter.getMe();
+      const me = nativeBridge.isReadOnlyCredentialWindow() && !sessionStorageVault.getNativeTokens()
+        ? null : await currentAdapter.getMe();
       if (sessionGeneration !== bootGen) return;
       if (me) {
         await get().completeAuthenticatedSession(me.user, me.deviceId);
@@ -395,6 +440,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   async completeAuthenticatedSession(user, deviceId) {
     // Advance session generation and immediately dispose previous stream/WS/SyncEngine + adapter fetches (GPT Blocker #1 & rev 6)
     const myGen = ++sessionGeneration;
+    stopNativeRenewal?.();
+    stopNativeRenewal = null;
     currentAdapter.advanceSessionGeneration();
     get().streamingAbort?.abort();
     activeWsHandle?.disconnect();
@@ -408,7 +455,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       currentAdapter,
       (snap) => {
         if (!isSessionCurrent(myGen, user.id) || engine.isDisposed()) return;
-        sessionStorageVault.setSyncSnapshot(user.id, snap);
+        if (!nativeBridge.isReadOnlyCredentialWindow()) sessionStorageVault.setSyncSnapshot(user.id, snap);
         if (snap.preferences?.theme) {
           applyDocumentTheme(snap.preferences.theme);
         }
@@ -458,6 +505,22 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     await get().refreshProviders();
     if (!isSessionCurrent(myGen, user.id) || engine.isDisposed()) return;
+
+    if (nativeBridge.isReadOnlyCredentialWindow()) {
+      // A secondary view has its own in-memory engine and uses HTTP only.
+      await engine.pullDelta();
+      return;
+    }
+    if (nativeBridge.isNativeTauri() && !currentAdapter.isMock) {
+      stopNativeRenewal = startNativeSessionRenewal(currentAdapter, {
+        isCurrent: () => isSessionCurrent(myGen, user.id),
+        onExpired: () => {
+          if (!isSessionCurrent(myGen, user.id)) return;
+          clearSessionView();
+          get().showToast("error", "登录会话已失效，请重新登录");
+        },
+      });
+    }
 
     const wsHandle = currentAdapter.connectRealtime({
       onStatusChange: (status) => {
@@ -551,10 +614,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         }
       }
       if (!isCurrent()) return;
-      legAOAuthVault.save({ provider, state, codeVerifier, platform: capabilities.platform, appCallbackMode });
       saved = true;
       // The system browser may return after this WebView is destroyed.
-      await flushSecureCredentialWrites();
+      await flushSecureCredentialWrites(() => legAOAuthVault.save({ provider, state, codeVerifier, platform: capabilities.platform, appCallbackMode }));
       if (!isCurrent()) return;
       const url = currentAdapter.buildOAuthStartUrl(provider, {
         platform: capabilities.platform, redirect: "app", codeChallenge,
@@ -567,8 +629,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     } catch {
       if (!isCurrent()) return;
       if (saved) {
-        legAOAuthVault.clear();
-        try { await flushSecureCredentialWrites(); } catch { /* Report one safe error below. */ }
+        try { await flushSecureCredentialWrites(() => legAOAuthVault.clear()); } catch { /* Report one safe error below. */ }
       }
       if (isCurrent()) get().showToast("error", nativeBridge.isReadOnlyCredentialWindow()
         ? "请在主窗口发起原生登录" : "无法启动 OAuth 登录，请重试");
@@ -589,6 +650,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
   async logoutAndPurge() {
     const logoutGen = ++sessionGeneration;
+    stopNativeRenewal?.();
+    stopNativeRenewal = null;
+    selectionSessionRefresh = null;
     get().streamingAbort?.abort();
     activeWsHandle?.disconnect();
     activeWsHandle = null;
@@ -620,9 +684,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       serverLogoutFailed = true;
     }
     if (sessionGeneration === logoutGen) {
-      sessionStorageVault.purgeAllSessionData();
       try {
-        await flushSecureCredentialWrites();
+        await flushSecureCredentialWrites(() => sessionStorageVault.purgeAllSessionData());
       } catch {
         serverLogoutFailed = true;
       }
@@ -638,6 +701,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   async switchMockAccountRole(role) {
     if (!currentAdapter.isMock) return;
     sessionGeneration += 1;
+    stopNativeRenewal?.();
+    stopNativeRenewal = null;
     currentAdapter.advanceSessionGeneration();
     get().streamingAbort?.abort();
     activeWsHandle?.disconnect();
@@ -1280,6 +1345,48 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     set({ streamingAbort: null, streamingConversationId: null });
   },
 
+  async refreshSelectionSession() {
+    if (!nativeBridge.isReadOnlyCredentialWindow() || currentAdapter.isMock) return;
+    if (selectionSessionRefresh) return selectionSessionRefresh;
+    const adapter = currentAdapter;
+    const loadGen = sessionGeneration;
+    // Prevent an old identity's in-flight requests from observing a new cache.
+    adapter.advanceSessionGeneration();
+    get().streamingAbort?.abort();
+    const refresh = (async () => {
+      await nativeBridge.reloadSecureCredentials();
+      if (sessionGeneration !== loadGen || currentAdapter !== adapter) return;
+      const tokens = sessionStorageVault.getNativeTokens();
+      if (!tokens) {
+        if (get().user || activeSyncEngine) clearSessionView();
+        return;
+      }
+      const sameSession = get().user?.id === tokens.user.id && get().deviceId === tokens.deviceId &&
+        activeSyncEngine && !activeSyncEngine.isDisposed();
+      if (!sameSession) clearSessionView();
+      const requestGen = sessionGeneration;
+      const me = await adapter.getMe();
+      if (sessionGeneration !== requestGen || currentAdapter !== adapter) return;
+      if (!me) {
+        clearSessionView();
+        return;
+      }
+      if (!sameSession) {
+        await get().completeAuthenticatedSession(me.user, me.deviceId);
+      } else {
+        set({ user: me.user });
+        await get().refreshProviders();
+        if (isSessionCurrent(requestGen, me.user.id)) await activeSyncEngine?.pullDelta();
+      }
+    })();
+    selectionSessionRefresh = refresh;
+    try {
+      await refresh;
+    } finally {
+      if (selectionSessionRefresh === refresh) selectionSessionRefresh = null;
+    }
+  },
+
   async runSelectionStream({
     text,
     preset,
@@ -1287,12 +1394,35 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     sourceApp,
     existingConversationId,
     onChunk,
+    isCurrent,
   }) {
+    const beforeUser = get().user?.id;
+    const beforeDevice = get().deviceId;
+    try {
+      await get().refreshSelectionSession();
+    } catch {
+      get().showToast("error", "无法同步主窗口登录状态，请稍后重试");
+      return null;
+    }
+    if (isCurrent && !isCurrent()) return null;
+    if (get().user?.id !== beforeUser || get().deviceId !== beforeDevice) existingConversationId = null;
     const myEngine = activeSyncEngine;
-    if (!myEngine || myEngine.isDisposed()) return null;
     const state = get();
     const { user, providers } = state;
-    if (!user) return null;
+    if (!user || !myEngine || myEngine.isDisposed()) {
+      get().showToast("error", "请先在主窗口登录后使用划词");
+      return null;
+    }
+    if (nativeBridge.isReadOnlyCredentialWindow()) {
+      const currentPreset = (state.sync.preferences?.selectionPresets ?? DEFAULT_SELECTION_PRESETS)
+        .find((item) => item.id === preset.id);
+      if (!currentPreset) {
+        get().showToast("info", "划词预设已变更，请重新选择");
+        return null;
+      }
+      // A delayed click must not send the previous account's custom prompt.
+      preset = currentPreset;
+    }
     const myGen = sessionGeneration;
     const myUserId = user.id;
 
@@ -1607,39 +1737,40 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     const saved = await currentAdapter.upsertProvider(sanitizedReq);
     if (!isSessionCurrent(myGen, myUserId)) return;
 
-    if (saved.routeMode === "direct") {
-      const confirmedOrigin = resolveProviderUpstreamOrigin(
-        saved.kind,
-        saved.baseUrl,
-      );
-      if (localDirectApiKey !== undefined) {
-        if (localDirectApiKey.trim().length > 0 && confirmedOrigin) {
-          localDirectKeyVault.setKey(
+    await flushSecureCredentialWrites(() => {
+      if (saved.routeMode === "direct") {
+        const confirmedOrigin = resolveProviderUpstreamOrigin(
+          saved.kind,
+          saved.baseUrl,
+        );
+        if (localDirectApiKey !== undefined) {
+          if (localDirectApiKey.trim().length > 0 && confirmedOrigin) {
+            localDirectKeyVault.setKey(
+              myUserId,
+              saved.id,
+              localDirectApiKey,
+              confirmedOrigin,
+            );
+          } else {
+            localDirectKeyVault.removeKey(myUserId, saved.id);
+          }
+        } else {
+          const invalidated = localDirectKeyVault.invalidateIfOriginChanged(
             myUserId,
             saved.id,
-            localDirectApiKey,
             confirmedOrigin,
           );
-        } else {
-          localDirectKeyVault.removeKey(myUserId, saved.id);
+          if (invalidated) {
+            get().showToast(
+              "info",
+              "直连上游地址已变更，原绑定的本机 API Key 已自动作废，请重新录入确认",
+            );
+          }
         }
       } else {
-        const invalidated = localDirectKeyVault.invalidateIfOriginChanged(
-          myUserId,
-          saved.id,
-          confirmedOrigin,
-        );
-        if (invalidated) {
-          get().showToast(
-            "info",
-            "直连上游地址已变更，原绑定的本机 API Key 已自动作废，请重新录入确认",
-          );
-        }
+        localDirectKeyVault.removeKey(myUserId, saved.id);
       }
-    } else {
-      localDirectKeyVault.removeKey(myUserId, saved.id);
-    }
-    await flushSecureCredentialWrites();
+    });
     if (!isSessionCurrent(myGen, myUserId)) return;
     await get().refreshProviders();
   },
@@ -1649,8 +1780,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     const myUserId = get().user?.id;
     await currentAdapter.deleteProvider(providerId);
     if (!myUserId || !isSessionCurrent(myGen, myUserId)) return;
-    localDirectKeyVault.removeKey(myUserId, providerId);
-    await flushSecureCredentialWrites();
+    await flushSecureCredentialWrites(() => localDirectKeyVault.removeKey(myUserId, providerId));
     if (isSessionCurrent(myGen, myUserId)) {
       await get().refreshProviders();
     }

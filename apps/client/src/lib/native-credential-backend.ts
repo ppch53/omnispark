@@ -1,4 +1,4 @@
-import type { SecureCredentialBackend } from "./local-vault.js";
+import type { CredentialWriteOperation, SecureCredentialBackend } from "./local-vault.js";
 
 export const NATIVE_CREDENTIAL_LIMITS = {
   maxKeyLength: 256,
@@ -30,12 +30,17 @@ export class NativeCredentialBackend implements SecureCredentialBackend {
   private hydration: Promise<void> | null = null;
   private reloading: Promise<void> | null = null;
   private writeTail: Promise<void> = Promise.resolve();
-  private pendingWrites: Promise<void>[] = [];
+  private latestWrite: Promise<void> = Promise.resolve();
+  private writeScopes: Promise<void>[][] = [];
 
   constructor(
     private readonly transport: NativeCredentialTransport,
     readonly writable: boolean,
   ) {}
+
+  get canPersistSessionCache(): boolean {
+    return this.writable;
+  }
 
   hydrate(): Promise<void> {
     if (!this.hydration) {
@@ -124,16 +129,30 @@ export class NativeCredentialBackend implements SecureCredentialBackend {
         throw new Error("系统安全存储写入失败，请在主窗口重试");
       }
     });
-    this.pendingWrites.push(write);
-    // Recover the queue after a failed command; retain its failure for flush().
+    this.latestWrite = write;
+    for (const scope of this.writeScopes) scope.push(write);
+    // Failed operations cannot poison later operations in the serialized queue.
     this.writeTail = write.catch(() => undefined);
   }
 
-  async flush(): Promise<void> {
-    const writes = this.pendingWrites.splice(0);
-    const results = await Promise.allSettled(writes);
-    if (results.some((result) => result.status === "rejected")) {
-      throw new Error("系统安全存储写入失败，请在主窗口重试");
+  captureWrites<T>(operation: () => T): CredentialWriteOperation<T> {
+    const writes: Promise<void>[] = [];
+    this.writeScopes.push(writes);
+    try {
+      const value = operation();
+      const completion = Promise.allSettled(writes).then((results) => {
+        const failed = results.find((result) => result.status === "rejected");
+        if (failed?.status === "rejected") throw failed.reason;
+      });
+      void completion.catch(() => undefined);
+      return { value, completion };
+    } finally {
+      this.writeScopes.pop();
     }
+  }
+
+  /** Compatibility for immediate single-write callers; no historical failures. */
+  flush(): Promise<void> {
+    return this.latestWrite;
   }
 }

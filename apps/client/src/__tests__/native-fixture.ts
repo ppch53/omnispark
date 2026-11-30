@@ -10,7 +10,7 @@ export const nativeUser: User = {
 export function nativeTokens(suffix = "old"): AuthTokenResponse {
   return {
     accessToken: `access-${suffix}`, refreshToken: `refresh-token-${suffix}`,
-    expiresAt: Date.now() + 60_000, deviceId: "native-device", user: nativeUser,
+    expiresAt: Date.now() + 15 * 60_000, deviceId: "native-device", user: nativeUser,
   };
 }
 
@@ -24,6 +24,7 @@ export function deferred<T>() {
 /** Implements the M3 IPC contract, including a shared, serialized OS vault. */
 export function nativeRuntime(label = "main", platform: Platform = "macos") {
   const entries: Record<string, string> = {};
+  const listeners = new Map<string, Set<(event: { payload: unknown }) => void>>();
   let intents: NativeIntent[] = [];
   const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>): Promise<unknown> => {
     const payload = args?.payload as Record<string, string> | undefined;
@@ -48,7 +49,18 @@ export function nativeRuntime(label = "main", platform: Platform = "macos") {
   const runtime: TauriRuntimeAdapter = {
     getWindowLabel: () => label,
     invoke: invoke as TauriRuntimeAdapter["invoke"],
-    listen: async () => () => undefined,
+    listen: async <T>(event: string, handler: (event: { payload: T }) => void) => {
+      const callbacks = listeners.get(event) ?? new Set();
+      const callback = handler as (event: { payload: unknown }) => void;
+      callbacks.add(callback);
+      listeners.set(event, callbacks);
+      return () => { callbacks.delete(callback); };
+    },
   };
-  return { runtime, invoke, entries, queue: (batch: NativeIntent[]) => { intents = batch; } };
+  return {
+    runtime, invoke, entries, queue: (batch: NativeIntent[]) => { intents = batch; },
+    emit: (event: string, payload: unknown) => {
+      for (const handler of listeners.get(event) ?? []) handler({ payload });
+    },
+  };
 }
