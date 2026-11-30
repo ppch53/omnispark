@@ -138,7 +138,9 @@ item in the frontmost app and is never used for Finder.
   server.
 
   Manual runs can select `platform=macos`, `android`, or `ios` to package one
-  platform; the default `all` builds all three. macOS imports the configured
+  platform; the default `all` builds all three. `macos_runner` optionally
+  selects an Intel runner pool while retaining the universal macOS target.
+  macOS imports the configured
   P12 into a temporary CI keychain and passes its identity directly to Tauri,
   so fixed self-signed certificates do not need Apple-style names. Self-signed
   certificate trust is limited to code signing on the disposable runner;
