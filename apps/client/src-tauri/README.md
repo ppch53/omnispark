@@ -84,3 +84,41 @@ monitors (main thread) → worker thread → AX first (`AXSelectedText` +
 when AX yields nothing. Gates: config enabled, `AXIsProcessTrusted`,
 frontmost app not us / not blacklisted (built-in terminals + password
 managers, plus user entries), no secure input, no secure text field focus.
+The clipboard fallback additionally requires an enabled Edit → Copy menu
+item in the frontmost app and is never used for Finder.
+
+## Mobile notes
+
+- Android: `PROCESS_TEXT` enters through two activity-aliases
+  (`translate` / `explain`) of an invisible `ProcessTextActivity` that runs
+  in the caller's task (so `setResult` write-back is real) and hands a
+  per-session token to the single `singleTask` Tauri `MainActivity`;
+  intents with an unknown token are ignored. `gen/android` is committed
+  with these customisations; release signing reads `gen/android/keystore.properties`
+  (gitignored) and falls back to the debug key.
+- iOS: single bundle id `io.qzz.ppch.omnispark`, no app extensions, scene
+  lifecycle. tao 0.37 drops the first scene's connection-option URLs, so
+  `ios::install_scene_url_hook` wraps `TaoSceneDelegate`'s
+  `scene:willConnectToSession:options:` to deliver cold-start OAuth
+  callbacks (remove once tao handles them). OAuth prefers
+  `ASWebAuthenticationSession`.
+
+## CI
+
+- `.github/workflows/ci.yml`: web gate (install/build/typecheck/test + IPC
+  fixture check), macOS/iOS Rust gate (fmt, clippy, test, iOS check) and
+  Android clippy.
+- `.github/workflows/native-packages.yml`: dmg / apk / unsigned ipa on
+  `workflow_dispatch` and `v*` tags (draft release for tags), plus
+  unsigned verification builds for pull requests touching the native layer.
+  Repository variables (or secrets): `PUBLIC_ORIGIN` (required for release
+  builds), `VITE_API_BASE_URL`, `R2_UPLOAD_ORIGIN`,
+  `OMNISPARK_CSP_CONNECT_EXTRA`. Optional secrets:
+  `MACOS_CERTIFICATE_P12_BASE64`, `MACOS_CERTIFICATE_PASSWORD`,
+  `MACOS_SIGNING_IDENTITY` (fixed self-signed certificate: a stable
+  designated requirement keeps the Accessibility grant and keychain access
+  across upgrades; without it builds are ad-hoc signed), and
+  `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
+  `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`. The Android job prints the
+  signing certificate SHA-256 to configure `ANDROID_APP_LINK_SHA256` on the
+  server.
