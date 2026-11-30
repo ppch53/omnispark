@@ -244,8 +244,10 @@ describe("7-day selection expiry, atomic promotion guards, SSE & real Tauri v2 e
     let unlistenCallCount = 0;
 
     const fakeTauriRuntime: TauriRuntimeAdapter = {
+      getWindowLabel: () => "main",
       async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
         invokedCmds.push({ cmd, args });
+        if (cmd === "secure_store_load") return { entries: {} } as T;
         if (cmd === TAURI_COMMANDS.GET_PLATFORM_CAPABILITIES) {
           return {
             platform: "macos",

@@ -1,4 +1,5 @@
 import {
+  AuthTokenResponseSchema,
   SafeHttpUrlSchema,
   type AuthTokenResponse,
   type Platform,
@@ -46,10 +47,18 @@ export interface BoundDirectCredential {
  */
 export interface SecureCredentialBackend {
   readonly isPersistentOsKeychain: boolean;
+  readonly canPersistSessionCache?: boolean;
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
   clearPrefix(prefix: string): void;
+  flush?(): Promise<void>;
+  captureWrites?<T>(operation: () => T): CredentialWriteOperation<T>;
+}
+
+export interface CredentialWriteOperation<T> {
+  value: T;
+  completion: Promise<void>;
 }
 
 class EphemeralMemoryCredentialBackend implements SecureCredentialBackend {
@@ -92,6 +101,27 @@ export function resetSecureCredentialBackendForTests(): void {
 
 export function hasPersistentSecureStorage(): boolean {
   return activeSecureBackend.isPersistentOsKeychain;
+}
+
+/** Capture synchronous mutations now and wait only for their native writes. */
+export function captureSecureCredentialWrites<T>(operation: () => T): CredentialWriteOperation<T> {
+  const captured = activeSecureBackend.captureWrites?.(operation) ?? (() => {
+    const value = operation();
+    return { value, completion: activeSecureBackend.flush?.() ?? Promise.resolve() };
+  })();
+  // Logout captures its writes before queuing network work, and awaits them later.
+  void captured.completion.catch(() => undefined);
+  return captured;
+}
+
+export async function flushSecureCredentialWrites<T = void>(operation?: () => T): Promise<T> {
+  if (!operation) {
+    await activeSecureBackend.flush?.();
+    return undefined as T;
+  }
+  const captured = captureSecureCredentialWrites(operation);
+  await captured.completion;
+  return captured.value;
 }
 
 function safeGetNonSecretStorage(): Storage | null {
@@ -417,7 +447,7 @@ export const sessionStorageVault = {
     const raw = activeSecureBackend.getItem(NATIVE_TOKENS_SLOT);
     if (!raw) return null;
     try {
-      return JSON.parse(raw) as AuthTokenResponse;
+      return AuthTokenResponseSchema.parse(JSON.parse(raw));
     } catch {
       return null;
     }
@@ -443,7 +473,7 @@ export const sessionStorageVault = {
    * Reads user-isolated sync snapshot ONLY if stored owner matches `userId`.
    */
   getSyncSnapshot<T>(userId: string): T | null {
-    if (!userId) return null;
+    if (!userId || activeSecureBackend.canPersistSessionCache === false) return null;
     const envelope = readNonSecretJson<OwnedSyncCacheEnvelope<T> | null>(
       syncCacheKey(userId),
       null,
@@ -455,7 +485,7 @@ export const sessionStorageVault = {
   },
 
   setSyncSnapshot(userId: string, snapshot: unknown): void {
-    if (!userId) return;
+    if (!userId || activeSecureBackend.canPersistSessionCache === false) return;
     const storage = safeGetNonSecretStorage();
     if (!storage) return;
     const key = syncCacheKey(userId);
@@ -471,16 +501,22 @@ export const sessionStorageVault = {
   },
 
   getDrafts(userId: string): Record<string, string> {
-    if (!userId) return {};
+    if (!userId || activeSecureBackend.canPersistSessionCache === false) return {};
     return readNonSecretJson<Record<string, string>>(draftsCacheKey(userId), {});
   },
 
   setDraft(userId: string, conversationKey: string, text: string): void {
-    if (!userId) return;
+    if (!userId || activeSecureBackend.canPersistSessionCache === false) return;
     const drafts = this.getDrafts(userId);
     if (!text.trim()) delete drafts[conversationKey];
     else drafts[conversationKey] = text;
     writeNonSecretJson(draftsCacheKey(userId), drafts);
+  },
+
+  /** An expired session is not a user request to erase keys or offline work. */
+  clearSessionTokens(): void {
+    activeSecureBackend.removeItem(NATIVE_TOKENS_SLOT);
+    inMemoryWebSession = null;
   },
 
   /**
@@ -496,6 +532,7 @@ export const sessionStorageVault = {
       localDirectKeyVault.clearAll();
     }
 
+    if (activeSecureBackend.canPersistSessionCache === false) return;
     scrubLegacyAndSecretKeysFromLocalStorage();
     const storage = safeGetNonSecretStorage();
     if (!storage) return;

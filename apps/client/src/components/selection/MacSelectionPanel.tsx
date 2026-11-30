@@ -22,6 +22,7 @@ export const MacSelectionPanel: React.FC = () => {
   const messagesByConversation = useAppStore((s) => s.sync.messagesByConversation);
   const streamingConversationId = useAppStore((s) => s.streamingConversationId);
   const runSelectionStream = useAppStore((s) => s.runSelectionStream);
+  const refreshSelectionSession = useAppStore((s) => s.refreshSelectionSession);
   const stopActiveStream = useAppStore((s) => s.stopActiveStream);
   const promoteSelectionConversation = useAppStore(
     (s) => s.promoteSelectionConversation,
@@ -36,9 +37,12 @@ export const MacSelectionPanel: React.FC = () => {
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [pinned, setPinned] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [sessionLoading, setSessionLoading] = useState(false);
 
   const cardRef = useRef<HTMLDivElement | null>(null);
   const lastResizeTsRef = useRef<number>(0);
+  const selectionVersion = useRef(0);
+  const conversationOwner = useRef<string | null>(null);
 
   const presets = [...(preferences?.selectionPresets ?? DEFAULT_SELECTION_PRESETS)].sort(
     (a, b) => a.order - b.order,
@@ -46,18 +50,26 @@ export const MacSelectionPanel: React.FC = () => {
 
   useEffect(() => {
     const unsubShow = nativeBridge.onMacSelectionToolbarShow((ev) => {
+      const version = ++selectionVersion.current;
       stopActiveStream();
       setSelectionEvent(ev);
       setExpandedPreset(null);
       setConversationId(null);
+      conversationOwner.current = null;
+      setSessionLoading(true);
+      void refreshSelectionSession().catch(() => undefined).finally(() => {
+        if (selectionVersion.current === version) setSessionLoading(false);
+      });
     });
 
     const unsubHidden = nativeBridge.onSelectionWindowHidden(() => {
+      selectionVersion.current += 1;
       // Handoff §4.3: Immediately abort active stream and clean up when hidden!
       stopActiveStream();
       setExpandedPreset(null);
       setConversationId(null);
       setSelectionEvent(null);
+      setSessionLoading(false);
     });
 
     // Seed an initial event if opened directly via ?view=selection_panel in browser preview
@@ -67,10 +79,11 @@ export const MacSelectionPanel: React.FC = () => {
     }
 
     return () => {
+      selectionVersion.current += 1;
       unsubShow();
       unsubHidden();
     };
-  }, [stopActiveStream]);
+  }, [stopActiveStream, refreshSelectionSession]);
 
   const throttledResize = () => {
     if (!selectionEvent || !cardRef.current) return;
@@ -89,26 +102,48 @@ export const MacSelectionPanel: React.FC = () => {
 
   const handleSelectPreset = async (preset: SelectionPreset) => {
     if (!selectionEvent) return;
-    setExpandedPreset(preset);
+    const version = selectionVersion.current;
+    try {
+      await refreshSelectionSession();
+    } catch {
+      useAppStore.getState().showToast("error", "无法同步主窗口登录状态，请稍后重试");
+      return;
+    }
+    if (selectionVersion.current !== version) return;
+    const state = useAppStore.getState();
+    const freshPreset = (state.sync.preferences?.selectionPresets ?? DEFAULT_SELECTION_PRESETS)
+      .find((item) => item.id === preset.id);
+    if (!freshPreset) {
+      state.showToast("info", "划词预设已变更，请重新选择");
+      return;
+    }
+    setExpandedPreset(freshPreset);
 
     await nativeBridge.expandSelectionWindow({
       selectionId: selectionEvent.selectionId,
-      presetId: preset.id,
+      presetId: freshPreset.id,
       width: 440,
       height: 290,
     });
+    if (selectionVersion.current !== version) return;
 
-    const nextConvId = conversationId ?? `sel-${selectionEvent.selectionId}`;
+    const owner = `${state.user?.id}:${state.deviceId}`;
+    const nextConvId = conversationOwner.current === owner && conversationId
+      ? conversationId : `sel-${crypto.randomUUID()}`;
+    conversationOwner.current = owner;
     setConversationId(nextConvId);
 
-    await runSelectionStream({
+    const result = await runSelectionStream({
       text: selectionEvent.text,
-      preset,
+      preset: freshPreset,
       sourcePlatform: "macos",
       sourceApp: selectionEvent.sourceAppName ?? selectionEvent.sourceApp,
       existingConversationId: nextConvId,
       onChunk: throttledResize,
+      isCurrent: () => selectionVersion.current === version,
     });
+    if (selectionVersion.current !== version) return;
+    if (result) setConversationId(result.conversationId);
     throttledResize();
   };
 
@@ -183,6 +218,7 @@ export const MacSelectionPanel: React.FC = () => {
               key={preset.id}
               type="button"
               data-testid={`mac-preset-${preset.id}`}
+              disabled={sessionLoading}
               onClick={() => void handleSelectPreset(preset)}
               className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:bg-accent-soft hover:text-accent"
             >
