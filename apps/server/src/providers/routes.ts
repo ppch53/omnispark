@@ -51,8 +51,9 @@ export interface ProxyTarget {
 }
 
 /**
- * §5.3 — re-reads the row on every call. Returns null-ish via exceptions:
- * 404 not_found, 403 model_not_allowed, 400 route_mode_direct.
+ * §5.3 — re-reads the row on every call. 404 not_found only for an unknown provider id;
+ * members hitting an unshared/unusable provider get 403 model_not_allowed (contract §2.4);
+ * direct-mode providers get 400 route_mode_direct.
  */
 export function resolveProxyTarget(deps: AppDeps, userId: string, providerId: string, modelId: string): ProxyTarget {
   const row = getProvider(deps.db, providerId);
@@ -65,18 +66,19 @@ export function resolveProxyTarget(deps: AppDeps, userId: string, providerId: st
     if (!models.some((m) => m.id === modelId)) throw new ApiException(403, "model_not_allowed");
     return { row, apiKey: key };
   }
-  // non-owner: must be shared, owner must not be disabled
-  if (row.shared_with_members !== 1) throw new ApiException(404, "not_found");
+  // non-owner: contract §2.4 — once sharing is off (or the owner/key/model is unusable)
+  // the proxy answers 403 model_not_allowed; only an unknown provider id is a 404
+  if (row.shared_with_members !== 1) throw new ApiException(403, "model_not_allowed");
   const owner = deps.db.prepare("SELECT disabled_at FROM users WHERE id = ?").get(row.owner_user_id) as
     | { disabled_at: number | null }
     | undefined;
-  if (!owner || owner.disabled_at != null) throw new ApiException(404, "not_found");
+  if (!owner || owner.disabled_at != null) throw new ApiException(403, "model_not_allowed");
   const models = JSON.parse(row.models_json) as ModelOption[];
   const sharedIds = new Set(JSON.parse(row.shared_model_ids_json) as string[]);
   const authorized = models.filter((m) => sharedIds.has(m.id)).some((m) => m.id === modelId);
   if (!authorized) throw new ApiException(403, "model_not_allowed");
   const key = decryptKey(deps, row);
-  if (!key) throw new ApiException(404, "not_found");
+  if (!key) throw new ApiException(403, "model_not_allowed");
   return { row, apiKey: key };
 }
 

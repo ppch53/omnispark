@@ -5,6 +5,7 @@ import {
   ProxyChatRequestSchema,
   type NormalizedSseEvent,
   type ProviderKind,
+  type ProxyChatRequest,
   type UpstreamImagePart,
 } from "@omnispark/shared";
 import {
@@ -101,6 +102,41 @@ async function loadProxyImages(
   }
 }
 
+
+function buildRequest(
+  target: { row: { kind: string; base_url: string | null }; apiKey: string },
+  body: ProxyChatRequest,
+  images: LoadedImage[],
+) {
+  return buildUpstreamRequest(target.row.kind as ProviderKind, {
+    baseUrl: target.row.base_url,
+    apiKey: target.apiKey,
+    modelId: body.modelId,
+    messages: body.messages.map((m) => ({
+      role: m.role,
+      content: m.content,
+      images: m.attachmentIds
+        .map((id) => images.find((img) => img.attachmentId === id))
+        .filter((x): x is LoadedImage => x != null)
+        .map((x): UpstreamImagePart => ({ mimeType: x.mimeType, dataBase64: x.dataBase64 })),
+    })),
+    temperature: body.temperature,
+    maxOutputTokens: body.maxOutputTokens,
+    reasoning: body.reasoning ?? null,
+    enableNativeWebSearch: body.enableNativeWebSearch,
+  });
+}
+
+function isAllowedUrl(deps: AppDeps, url: string): boolean {
+  if (deps.outbound.validateUrl) return deps.outbound.validateUrl(url);
+  try {
+    validateStaticUrl(url, { allowHttp: false });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function createProxyRoutes(deps: AppDeps): Hono<{ Variables: AppVariables }> {
   const requireAuth = makeRequireAuth(deps);
   const app = new Hono<{ Variables: AppVariables }>();
@@ -159,35 +195,15 @@ export function createProxyRoutes(deps: AppDeps): Hono<{ Variables: AppVariables
       const target = resolveProxyTarget(deps, userId, body.providerId, body.modelId);
       for (const id of attachmentIds) checkProxyAttachment(deps, id, userId, deps.clock.now());
 
-      // static URL validation of the provider base URL before streaming
-      const upstreamReq = buildUpstreamRequest(target.row.kind as ProviderKind, {
-        baseUrl: target.row.base_url,
-        apiKey: target.apiKey,
-        modelId: body.modelId,
-        messages: body.messages.map((m) => ({
-          role: m.role,
-          content: m.content,
-          images: m.attachmentIds
-            .map((id) => images.find((img) => img.attachmentId === id))
-            .filter((x): x is LoadedImage => x != null)
-            .map((x): UpstreamImagePart => ({ mimeType: x.mimeType, dataBase64: x.dataBase64 })),
-        })),
-        temperature: body.temperature,
-        maxOutputTokens: body.maxOutputTokens,
-        reasoning: body.reasoning ?? null,
-        enableNativeWebSearch: body.enableNativeWebSearch,
-      });
-      const urlOk = deps.outbound.validateUrl
-        ? deps.outbound.validateUrl(upstreamReq.url)
-        : (() => {
-            try {
-              validateStaticUrl(upstreamReq.url, { allowHttp: false });
-              return true;
-            } catch {
-              return false;
-            }
-          })();
-      if (!urlOk) throw new ApiException(400, "ssrf_blocked");
+      // static URL validation of the provider base URL before streaming.
+      // the upstream URL is independent of message content — text-only build avoids
+      // building the multi-MiB base64 body twice (the real body is built in-stream)
+      const probeReq = buildRequest(
+        target,
+        { ...body, messages: body.messages.map((m) => ({ ...m, attachmentIds: [] })) },
+        [],
+      );
+      if (!isAllowedUrl(deps, probeReq.url)) throw new ApiException(400, "ssrf_blocked");
 
       if (deps.outbound.hasCapacity && !deps.outbound.hasCapacity(userId)) {
         throw new ApiException(429, "too_many_concurrent_requests");
@@ -270,10 +286,23 @@ export function createProxyRoutes(deps: AppDeps): Hono<{ Variables: AppVariables
             await writeEvent(normalizedError("aborted", false));
             return;
           }
+          let fresh;
           try {
-            resolveProxyTarget(deps, userId, body.providerId, body.modelId);
+            fresh = resolveProxyTarget(deps, userId, body.providerId, body.modelId);
           } catch {
             await writeEvent(normalizedError("model_not_allowed", false));
+            return;
+          }
+          try {
+            for (const id of attachmentIds) checkProxyAttachment(deps, id, userId, deps.clock.now());
+          } catch {
+            await writeEvent(normalizedError("aborted", false));
+            return;
+          }
+          // no await between the rechecks above and dispatch below
+          const upstreamReq = buildRequest(fresh, body, images);
+          if (!isAllowedUrl(deps, upstreamReq.url)) {
+            await writeEvent(normalizedError("upstream_unavailable", false));
             return;
           }
 
@@ -315,11 +344,11 @@ export function createProxyRoutes(deps: AppDeps): Hono<{ Variables: AppVariables
             } catch {
               // classification still proceeds with empty body
             }
-            await writeEvent(mapUpstreamHttpError(target.row.kind as ProviderKind, upstream.status, bodyText));
+            await writeEvent(mapUpstreamHttpError(fresh.row.kind as ProviderKind, upstream.status, bodyText));
             return;
           }
 
-          const parser = parseUpstreamStream(target.row.kind as ProviderKind, {
+          const parser = parseUpstreamStream(fresh.row.kind as ProviderKind, {
             maxEventBytes: deps.limits.sse.MAX_EVENT_BYTES,
           });
           const decoder = new TextDecoder();

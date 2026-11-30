@@ -1,9 +1,10 @@
 import { describe, it, expect } from "vitest";
 import type http from "node:http";
 import { createTestHarness, type TestHarness } from "./harness.js";
-import { createFakeUpstream, createTestOutbound, insertProvider, type FakeUpstream } from "./upstream.js";
+import { createFakeUpstream, createTestOutbound, insertProvider, parseSseBody, type FakeUpstream } from "./upstream.js";
 import { MemoryObjectStore } from "../storage/memory.js";
 import { aesGcmEncrypt } from "../lib/crypto.js";
+import type { OutboundClient } from "../deps.js";
 import type { ObjectStore } from "../storage/object-store.js";
 
 function jb<T>(): (v: unknown) => T {
@@ -173,7 +174,7 @@ describe("proxy pre-stream revocation coverage (item A)", () => {
     }
   });
 
-  it("c) admin turns sharing off while paused → 404 not_found", async () => {
+  it("c) admin turns sharing off while paused → 403 model_not_allowed", async () => {
     const inner = new MemoryObjectStore();
     const p = pausableStore(inner);
     const s = await baseSetup(okUpstream, p.store, inner);
@@ -190,8 +191,8 @@ describe("proxy pre-stream revocation coverage (item A)", () => {
       s.h.db.prepare("UPDATE providers SET shared_with_members = 0 WHERE id = ?").run(s.providerId);
       p.open();
       const res = await promise;
-      expect(res.status).toBe(404);
-      expect(jb<{ error: { code: string } }>()(await res.json()).error.code).toBe("not_found");
+      expect(res.status).toBe(403);
+      expect(jb<{ error: { code: string } }>()(await res.json()).error.code).toBe("model_not_allowed");
       expect(s.upstream.requests.length).toBe(0);
       expect(s.h.deps.streams.count()).toBe(0);
     } finally {
@@ -335,7 +336,7 @@ describe("proxy pre-stream revocation coverage (item A)", () => {
     }
   });
 
-  it("h) established stream survives sharing-off mid-stream; next request → 404", async () => {
+  it("h) established stream survives sharing-off mid-stream; next request → 403", async () => {
     const slowUpstream = (_req: http.IncomingMessage, res: http.ServerResponse) => {
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "a" }, finish_reason: null }] })}\n\n`);
@@ -373,9 +374,166 @@ describe("proxy pre-stream revocation coverage (item A)", () => {
         body: chatBody(s.providerId),
         token: mBody.accessToken,
       });
-      expect(next.status).toBe(404);
+      expect(next.status).toBe(403);
     } finally {
       await s.close();
     }
   }, 10_000);
+
+  // the hook runs inside the PRE-STREAM hasCapacity call — simulating a change in the
+  // window between the pre-stream checks and the in-stream dispatch
+  function hookedOutbound(upstream: FakeUpstream, hook: () => void): OutboundClient {
+    const base = createTestOutbound(upstream) as OutboundClient & Record<string, unknown>;
+    const origHasCapacity = base.hasCapacity!.bind(base);
+    let fired = false;
+    return {
+      ...base,
+      hasCapacity: (userId: string) => {
+        if (!fired) {
+          fired = true;
+          hook();
+        }
+        return origHasCapacity(userId);
+      },
+    } as OutboundClient;
+  }
+
+  async function hookedSetup(
+    handler: (req: http.IncomingMessage, res: http.ServerResponse, body: string) => void,
+    hook: (ctx: { h: TestHarness }) => void,
+    opts: { withStore?: boolean } = {},
+  ) {
+    const upstream = await createFakeUpstream(handler);
+    let hookFn = () => {};
+    const h = createTestHarness({
+      outbound: hookedOutbound(upstream, () => hookFn()),
+      objectStore: opts.withStore ? new MemoryObjectStore() : null,
+    });
+    const providerId = "prov-1";
+    const login = await h.loginNative();
+    const keyEnc = aesGcmEncrypt(
+      h.deps.config.serverEncryptionKey,
+      new TextEncoder().encode("sk-upstream-key"),
+      `provider:${providerId}`,
+    );
+    insertProvider(h.db, {
+      id: providerId,
+      ownerUserId: login.userId,
+      baseUrl: "http://api.upstream.test/v1",
+      apiKeyEnc: keyEnc,
+      models: [{ id: "gpt-4o", label: "GPT-4o" }],
+      sharedWithMembers: 1,
+      sharedModelIds: ["gpt-4o"],
+    });
+    hookFn = () => hook({ h });
+    return { h, upstream, providerId, login, close: () => upstream.close() };
+  }
+
+  it("i) dispatch uses the LAST recheck's key + base URL", async () => {
+    const s = await hookedSetup(okUpstream, ({ h }) => {
+      const rotated = aesGcmEncrypt(
+        h.deps.config.serverEncryptionKey,
+        new TextEncoder().encode("sk-rotated"),
+        "provider:prov-1",
+      );
+      h.db.prepare("UPDATE providers SET api_key_enc = ?, base_url = ? WHERE id = 'prov-1'").run(rotated, "http://rotated.test/v2");
+    });
+    try {
+      const res = await s.h.request("POST", "/api/proxy/chat/completions", {
+        body: chatBody(s.providerId),
+        token: s.login.accessToken,
+      });
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(text).toContain('"type":"done"');
+      expect(s.upstream.requests.length).toBe(1);
+      expect(s.upstream.requests[0]!.headers.authorization).toBe("Bearer sk-rotated");
+      expect(s.upstream.requests[0]!.url).toBe("/v2/chat/completions");
+      expect(s.upstream.requests[0]!.headers.host).toContain("rotated.test");
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("j) attachment selection expires in the dispatch window → in-stream error aborted, no upstream", async () => {
+    let storeRef!: MemoryObjectStore;
+    const s = await hookedSetup(
+      okUpstream,
+      ({ h }) => {
+        h.clock.advance(61_000);
+      },
+      { withStore: true },
+    );
+    storeRef = s.h.deps.objectStore as unknown as MemoryObjectStore;
+    void storeRef;
+    try {
+      const inner = s.h.deps.objectStore as unknown as MemoryObjectStore;
+      insertReadyImage(s.h, inner, s.login.userId, "att-1");
+      const now = s.h.clock.now();
+      s.h.db
+        .prepare("INSERT INTO conversations (id, user_id, type, expires_at, version, updated_at, created_at) VALUES ('cv', ?, 'selection', ?, 1, ?, ?)")
+        .run(s.login.userId, now + 30_000, now, now);
+      s.h.db
+        .prepare("INSERT INTO messages (id, conversation_id, user_id, role, status, content_markdown, version, created_at, updated_at) VALUES ('mv', 'cv', ?, 'user', 'done', 'x', 1, ?, ?)")
+        .run(s.login.userId, now, now);
+      s.h.db.prepare("INSERT INTO message_attachments (message_id, attachment_id, position) VALUES ('mv', 'att-1', 0)").run();
+      const res = await s.h.request("POST", "/api/proxy/chat/completions", {
+        body: chatBody(s.providerId, ["att-1"]),
+        token: s.login.accessToken,
+      });
+      expect(res.status).toBe(200);
+      const events = parseSseBody(await res.text()).map((e) => e.json) as { type: string; code?: string }[];
+      expect(events[0]!.type).toBe("start");
+      const terminal = events[events.length - 1]!;
+      expect(terminal.type).toBe("error");
+      expect(terminal.code).toBe("aborted");
+      expect(s.upstream.requests.length).toBe(0);
+      expect(s.h.deps.streams.count()).toBe(0);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("k) sharing turned off in the dispatch window (member) → in-stream error model_not_allowed", async () => {
+    const s = await hookedSetup(okUpstream, ({ h }) => {
+      h.db.prepare("UPDATE providers SET shared_with_members = 0 WHERE id = 'prov-1'").run();
+    });
+    try {
+      const member = await s.h.createMember(null);
+      const mLogin = await s.h.loginKey("android", member.accessKey);
+      const mToken = jb<{ accessToken: string }>()(await mLogin.json()).accessToken;
+      const res = await s.h.request("POST", "/api/proxy/chat/completions", {
+        body: chatBody(s.providerId),
+        token: mToken,
+      });
+      expect(res.status).toBe(200);
+      const events = parseSseBody(await res.text()).map((e) => e.json) as { type: string; code?: string }[];
+      const terminal = events[events.length - 1]!;
+      expect(terminal.type).toBe("error");
+      expect(terminal.code).toBe("model_not_allowed");
+      expect(s.upstream.requests.length).toBe(0);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("l) base URL rotated to link-local in the dispatch window → in-stream error upstream_unavailable", async () => {
+    const s = await hookedSetup(okUpstream, ({ h }) => {
+      h.db.prepare("UPDATE providers SET base_url = 'https://169.254.169.254/v1' WHERE id = 'prov-1'").run();
+    });
+    try {
+      const res = await s.h.request("POST", "/api/proxy/chat/completions", {
+        body: chatBody(s.providerId),
+        token: s.login.accessToken,
+      });
+      expect(res.status).toBe(200);
+      const events = parseSseBody(await res.text()).map((e) => e.json) as { type: string; code?: string }[];
+      const terminal = events[events.length - 1]!;
+      expect(terminal.type).toBe("error");
+      expect(terminal.code).toBe("upstream_unavailable");
+      expect(s.upstream.requests.length).toBe(0);
+    } finally {
+      await s.close();
+    }
+  });
 });

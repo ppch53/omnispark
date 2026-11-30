@@ -164,7 +164,7 @@ Response (`SyncPullResponse`): `{ mode, syncEpoch, snapshotCursor, nextCursor, m
 | Method | Path | Auth | Body → Success |
 |---|---|---|---|
 | POST | `/api/attachments/presign` | session | `AttachmentPresignRequestSchema` → `201 { attachmentId, stagingKey, uploadUrl, requiredHeaders, expiresAt }` |
-| POST | `/api/attachments/:id/complete` | session | optional `{ sha256?, width?, height? }` → `200 { attachment }`; errors `409 attachment_not_pending`, `409 upload_missing`, `400` `details.reason: sha256_declared_mismatch`, `422 attachment_invalid` `details.reason: size_mismatch\|too_large\|sha256_mismatch\|magic_mismatch\|extraction_failed\|extraction_timeout`; safe to retry — the first declared sha256 binds all retries; a `verifying` row inside its 120 s lease answers `409 attachment_not_pending` (retry after the lease or after the concurrent attempt finishes); client-supplied `width`/`height` are only used when the image dimensions cannot be sniffed from the verified bytes |
+| POST | `/api/attachments/:id/complete` | session | optional `{ sha256?, width?, height? }` → `200 { attachment }`; errors `409 attachment_not_pending`, `409 upload_missing`, `400` `details.reason: sha256_declared_mismatch`, `422 attachment_invalid` `details.reason: size_mismatch\|too_large\|sha256_mismatch\|magic_mismatch\|extraction_failed\|extraction_timeout`; safe to retry — the first declared sha256 binds all retries; retries recover from an already-frozen immutable final object first, and the verified digest is bound before freezing; `409 attachment_not_pending` is also returned when this attempt lost its claim to a concurrent attempt; every ready receipt (including idempotent replays) passes the live-reference access check → `410 selection_expired` / `404 not_found` when it fails; a `verifying` row inside its 120 s lease answers `409 attachment_not_pending` (retry after the lease or after the concurrent attempt finishes); client-supplied `width`/`height` are only used when the image dimensions cannot be sniffed from the verified bytes |
 | GET | `/api/attachments/:id` | session | → `{ attachment }`; expired-selection-only → `410 selection_expired` (no `extractedText`) |
 | GET | `/api/attachments/:id/url` | session | → `{ url, expiresAt }` same-origin signed content URL (see §7); `expiresAt = min(now + 5 min, selection cap)` |
 | GET | `/api/attachments/:id/content?d&exp&sig` | **signed URL** (no session header) | → `200` bytes, see §7 |
@@ -190,17 +190,19 @@ Response (`SyncPullResponse`): `{ mode, syncEpoch, snapshotCursor, nextCursor, m
 
 `POST /api/proxy/chat/completions` either fails **before** streaming with a JSON error or returns `200 text/event-stream` and streams normalized events: `start` → `delta`* → exactly one terminal event (`done` or `error`). In-stream errors are terminal SSE `error` events with normalized codes (`upstream_unavailable`, `aborted`, `timeout`, `stream_budget_exceeded`, `model_not_allowed`, …), never HTTP status changes.
 
+The upstream request is built from the provider row read at the final recheck immediately before dispatch (key rotation / base-URL changes in that window apply to the in-flight request). After `start`: lost provider/model authorization → `error model_not_allowed`; revoked session or an attachment that is no longer accessible → `error aborted`; a base URL failing the SSRF rules → `error upstream_unavailable`.
+
 Pre-stream JSON error codes (all re-checked after attachment preparation, so revocation/sharing changes during prep never reach upstream):
 
 | Status | Code | When |
 |---|---|---|
 | 401 | `unauthorized` | device session revoked |
 | 403 | `account_disabled` | user disabled |
-| 403 | `model_not_allowed` | model not in the (shared) provider's allowlist |
+| 403 | `model_not_allowed` | model not in the (shared) provider's allowlist, or (members) the provider is no longer shared / the owner is disabled — matching contract §2.4 |
 | 400 | `route_mode_direct` | direct-mode providers cannot use the server proxy |
 | 400 | `invalid_request` | bad body; non-image/foreign/not-ready attachment; client aborted during prep |
 | 400 | `ssrf_blocked` | provider base URL fails static egress rules |
-| 404 | `not_found` | provider missing, or shared provider unshared/owner-disabled (for members) |
+| 404 | `not_found` | unknown provider id only |
 | 410 | `selection_expired` | image referenced only by expired selection conversations |
 | 413 | `payload_too_large` | `details.reason`: `too_many_images` (> 8 distinct) \| `image_bytes_exceeded` (> 20 MiB decoded total or > 15 MiB for one image) |
 | 429 | `too_many_concurrent_requests` | image-prep or upstream concurrency budget exhausted |
@@ -215,7 +217,7 @@ Image budgets: max **8** distinct attachments per request, **20 MiB** decoded by
 
 `/url` returns a **same-origin server URL** of the form
 `{PUBLIC_ORIGIN}/api/attachments/{id}/content?d={deviceId}&exp={expiresAt}&sig={sig}`
-for both images and documents (R2 presigned GET is no longer used by routes). `sig` is an HMAC bound to `(attachment, user, device, expiresAt)`. `/content` re-validates at fetch time: signature shape+match (`403 forbidden`), expiry (`403`), live device session (`401 unauthorized` — revoking the device or disabling the user kills outstanding URLs), attachment access (`404`/`410 selection_expired`). Responses always carry `Content-Disposition: attachment; filename*=UTF-8''…`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-store`, `Content-Security-Policy: default-src 'none'; sandbox` (`<img>` rendering is unaffected by the attachment disposition).
+for both images and documents (R2 presigned GET is no longer used by routes). `sig` is an HMAC bound to `(attachment, user, device, expiresAt)`. `/content` re-validates at fetch time: signature shape+match (`403 forbidden`), expiry (`403`), live device session (`401 unauthorized` — revoking the device or disabling the user kills outstanding URLs), attachment access (`404`/`410 selection_expired`) — and validates everything **again after the object read, immediately before the body is sent**, so bytes are never released for a selection/device/attachment that died mid-read. Responses always carry `Content-Disposition: attachment; filename*=UTF-8''…`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-store`, `Content-Security-Policy: default-src 'none'; sandbox` (`<img>` rendering is unaffected by the attachment disposition).
 
 Tauri CSP note: because content URLs are same-origin, the client CSP `img-src`/`connect-src` must allow `PUBLIC_ORIGIN`.
 

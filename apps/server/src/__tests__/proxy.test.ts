@@ -172,7 +172,7 @@ describe("proxy chat completions", () => {
     }
   });
 
-  it("pre-stream rejects: unknown provider 404, wrong model 403, other user's provider 404", async () => {
+  it("pre-stream rejects: unknown provider 404, wrong model 403, other user's provider 403", async () => {
     const s = await setupProxy((req, res) => {
       res.end();
     });
@@ -196,7 +196,8 @@ describe("proxy chat completions", () => {
         body: chatBody(s.providerId),
         token: mToken,
       });
-      expect(r3.status).toBe(404);
+      expect(r3.status).toBe(403);
+      expect(jb<{ error: { code: string } }>()(await r3.json()).error.code).toBe("model_not_allowed");
     } finally {
       await s.close();
     }

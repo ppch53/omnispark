@@ -2,7 +2,6 @@ import { Hono } from "hono";
 import {
   AttachmentPresignRequestSchema,
   AttachmentCompleteRequestSchema,
-  type Attachment,
 } from "@omnispark/shared";
 import type { AppDeps, AppVariables } from "../deps.js";
 import { makeRequireAuth } from "../auth/middleware.js";
@@ -176,17 +175,27 @@ export function createAttachmentRoutes(deps: AppDeps): Hono<{ Variables: AppVari
       return { outcome: "claimed" as const, row: getAttachment(deps, id)! };
     });
     if (claimed.outcome === "not_found") throw new ApiException(404, "not_found");
+    const receipt = (readyRow: AttachmentRow): Response => {
+      const access = checkAttachmentAccess(deps.db, readyRow, userId, deps.clock.now(), { requireReady: true });
+      if (!access.ok) {
+        if (access.reason === "expired") throw new ApiException(410, "selection_expired");
+        throw new ApiException(404, "not_found");
+      }
+      return c.json({ attachment: toAttachmentView(readyRow) });
+    };
     if (claimed.outcome === "already_ready") {
-      return c.json({ attachment: toAttachmentView(claimed.row!) });
+      return receipt(claimed.row!);
     }
     if (claimed.outcome === "conflict") throw new ApiException(409, "attachment_not_pending");
     const row = claimed.row!;
 
     const fail = (reason: string): never => {
       const t = deps.clock.now();
-      immediate(deps.db, () => {
-        enqueueAttachmentDeletion(deps.db, id, t);
-      });
+      const outcome = immediate(deps.db, () => enqueueAttachmentDeletion(deps.db, id, t, { claim: claimToken }));
+      if (outcome === "skipped") {
+        // this attempt lost its claim — a newer attempt owns the row; delete nothing
+        throw new ApiException(409, "attachment_not_pending");
+      }
       throw new ApiException(422, "attachment_invalid", { details: { reason } });
     };
     const revertToPending = (): void => {
@@ -197,28 +206,36 @@ export function createAttachmentRoutes(deps: AppDeps): Hono<{ Variables: AppVari
         .run(id, claimToken);
     };
 
-    // source bytes: staging, or the immutable final key when a previous attempt froze but died before commit
+    // recovery-first: the immutable final object (frozen by an interrupted attempt) is
+    // authoritative — only when it is absent do we fall back to re-verifying staging
     const finalKey = `users/${userId}/attachments/${id}`;
     let bytes: Uint8Array;
     let sourceIsStaging = false;
+    let finalObj: { bytes: Uint8Array; etag: string | null } | null;
     try {
-      const staging = await store.getObject(row.staging_key, { maxBytes: MAX_BYTES });
-      if (staging) {
-        bytes = staging.bytes;
-        sourceIsStaging = true;
-      } else {
-        const final = await store.getObject(finalKey, { maxBytes: MAX_BYTES });
-        if (!final) {
-          revertToPending();
-          throw new ApiException(409, "upload_missing");
-        }
-        bytes = final.bytes;
-      }
+      finalObj = await store.getObject(finalKey, { maxBytes: MAX_BYTES });
     } catch (e) {
-      if (e instanceof ApiException) throw e;
-      if (e instanceof ObjectTooLargeError) fail("too_large");
+      if (e instanceof ObjectTooLargeError) return fail("too_large");
       revertToPending();
       throw e;
+    }
+    if (finalObj) {
+      bytes = finalObj.bytes;
+    } else {
+      let stagingObj: { bytes: Uint8Array; etag: string | null } | null;
+      try {
+        stagingObj = await store.getObject(row.staging_key, { maxBytes: MAX_BYTES });
+      } catch (e) {
+        if (e instanceof ObjectTooLargeError) return fail("too_large");
+        revertToPending();
+        throw e;
+      }
+      if (!stagingObj) {
+        revertToPending();
+        throw new ApiException(409, "upload_missing");
+      }
+      bytes = stagingObj.bytes;
+      sourceIsStaging = true;
     }
 
     const verified = await verifyAttachmentBytes(deps, row, bytes, row.sha256, body);
@@ -228,6 +245,11 @@ export function createAttachmentRoutes(deps: AppDeps): Hono<{ Variables: AppVari
     let committedBytes = bytes;
     let committed: VerifiedBytes = verified;
     if (sourceIsStaging) {
+      // bind the verified digest under the claim before writing anything immutable
+      const bind = deps.db
+        .prepare("UPDATE attachments SET sha256 = ? WHERE id = ? AND status = 'verifying' AND verify_claim = ?")
+        .run(verified.sha, id, claimToken);
+      if (bind.changes === 0) throw new ApiException(409, "attachment_not_pending");
       try {
         await store.putObject(finalKey, bytes, {
           contentType: row.mime_type,
@@ -236,21 +258,22 @@ export function createAttachmentRoutes(deps: AppDeps): Hono<{ Variables: AppVari
         });
       } catch (e) {
         if (e instanceof PreconditionFailedError) {
-          // final object already exists: it is immutable and authoritative — verify and commit THOSE bytes
-          let finalObj: { bytes: Uint8Array; etag: string | null } | null;
+          // final object already exists: it is immutable and authoritative — verify against
+          // the digest bound above (NOT the stale in-memory row value) and commit THOSE bytes
+          let existing: { bytes: Uint8Array; etag: string | null } | null;
           try {
-            finalObj = await store.getObject(finalKey, { maxBytes: MAX_BYTES });
+            existing = await store.getObject(finalKey, { maxBytes: MAX_BYTES });
           } catch (e2) {
             revertToPending();
             throw e2;
           }
-          if (!finalObj) {
+          if (!existing) {
             revertToPending();
             throw new ApiException(500, "internal");
           }
-          const recheck = await verifyAttachmentBytes(deps, row, finalObj.bytes, row.sha256, body);
+          const recheck = await verifyAttachmentBytes(deps, row, existing.bytes, verified.sha, body);
           if (!recheck.ok) return fail(recheck.reason);
-          committedBytes = finalObj.bytes;
+          committedBytes = existing.bytes;
           committed = recheck;
         } else {
           revertToPending();
@@ -272,41 +295,42 @@ export function createAttachmentRoutes(deps: AppDeps): Hono<{ Variables: AppVari
       return r.changes;
     });
     if (commit === 0) {
-      const cur = getAttachment(deps, id);
-      if (cur?.status === "ready") {
-        return c.json({ attachment: toAttachmentView(cur) });
-      }
-      if (cur?.status === "deleted") {
-        // cleanup raced us: the object we just wrote must not leak
-        const t = deps.clock.now();
-        immediate(deps.db, () => {
+      const probe = immediate(deps.db, () => {
+        const cur = getAttachment(deps, id);
+        if (cur?.status === "deleted") {
+          // cleanup raced us: the object we just wrote must not leak
+          const t = deps.clock.now();
           const insert = deps.db.prepare(
             "INSERT INTO r2_delete_outbox (object_key, attachment_id, enqueued_at, next_attempt_at) VALUES (?, ?, ?, ?)",
           );
           insert.run(finalKey, id, t, t);
           insert.run(row.staging_key, id, t, t);
-        });
+        }
+        return cur;
+      });
+      if (probe?.status === "ready") {
+        return receipt(probe);
+      }
+      if (probe?.status === "deleted") {
         throw new ApiException(404, "not_found");
       }
       throw new ApiException(409, "attachment_not_pending");
     }
 
-    // delete staging only after a successful commit; attachment_id NULL because the row is NOT deleted
-    if (sourceIsStaging) {
-      try {
-        await store.deleteObject(row.staging_key);
-      } catch {
-        const t = deps.clock.now();
-        deps.db
-          .prepare(
-            "INSERT INTO r2_delete_outbox (object_key, attachment_id, enqueued_at, next_attempt_at) VALUES (?, NULL, ?, ?)",
-          )
-          .run(row.staging_key, t, t);
-      }
+    // delete staging only after a successful commit — it may linger even when the bytes
+    // were recovered from the final object; deleting a missing key is a no-op.
+    // attachment_id NULL because the row is NOT deleted
+    try {
+      await store.deleteObject(row.staging_key);
+    } catch {
+      const t = deps.clock.now();
+      deps.db
+        .prepare(
+          "INSERT INTO r2_delete_outbox (object_key, attachment_id, enqueued_at, next_attempt_at) VALUES (?, NULL, ?, ?)",
+        )
+        .run(row.staging_key, t, t);
     }
-    const finalRow = getAttachment(deps, id)!;
-    const view: Attachment = toAttachmentView(finalRow);
-    return c.json({ attachment: view });
+    return receipt(getAttachment(deps, id)!);
   });
 
   app.get("/:id", requireAuth, (c) => {
@@ -363,11 +387,22 @@ export function createAttachmentRoutes(deps: AppDeps): Hono<{ Variables: AppVari
     if (!release) throw new ApiException(429, "too_many_concurrent_requests");
     let obj: { bytes: Uint8Array; etag: string | null } | null;
     try {
-      obj = await store.getObject(row.r2_key!, { maxBytes: MAX_BYTES });
+      obj = await store.getObject(row.r2_key!, { maxBytes: MAX_BYTES, signal: c.req.raw.signal });
     } finally {
       release();
     }
     if (!obj) throw new ApiException(404, "not_found");
+    // the read may have been slow — re-validate everything before any byte is sent
+    const t2 = deps.clock.now();
+    if (exp <= t2) throw new ApiException(403, "forbidden");
+    if (sessionState(deps.db, d, row.user_id) !== "active") throw new ApiException(401, "unauthorized");
+    const cur = getAttachment(deps, id);
+    if (!cur || cur.r2_key !== row.r2_key) throw new ApiException(404, "not_found");
+    const accessNow = checkAttachmentAccess(deps.db, cur, row.user_id, t2, { requireReady: true });
+    if (!accessNow.ok) {
+      if (accessNow.reason === "expired") throw new ApiException(410, "selection_expired");
+      throw new ApiException(404, "not_found");
+    }
     const contentType =
       row.mime_type === "text/plain" || row.mime_type === "text/markdown"
         ? `${row.mime_type}; charset=utf-8`
