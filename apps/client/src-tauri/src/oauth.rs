@@ -206,7 +206,8 @@ fn handle_connection(mut stream: TcpStream, port: u16, public_host: Option<&str>
     // accepted sockets inherit nonblocking from the listener; switch back so
     // the read timeout applies
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    // 5 s total deadline for reading the head (not per read)
+    let deadline = std::time::Instant::now() + READ_TIMEOUT;
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     // read the request head only (≤ 8 KiB)
@@ -215,6 +216,13 @@ fn handle_connection(mut stream: TcpStream, port: u16, public_host: Option<&str>
             respond_empty(&mut stream, "431 Request Header Fields Too Large");
             return false;
         }
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut chunk) {
             Ok(0) => return false,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
@@ -238,7 +246,8 @@ fn handle_connection(mut stream: TcpStream, port: u16, public_host: Option<&str>
         respond_empty(&mut stream, "400 Bad Request");
         return false;
     }
-    if !target.starts_with("/auth/callback") {
+    let path_part = target.split('?').next().unwrap_or("");
+    if path_part != "/auth/callback" {
         respond_empty(&mut stream, "404 Not Found");
         return false;
     }
@@ -474,8 +483,63 @@ mod tests {
         }
     }
 
+    /// loopback tests share the global listener singleton — serialize them
+    static LOOPBACK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn loopback_rejects_callback_suffix_path() {
+        let _serial = LOOPBACK_TEST_LOCK.lock().unwrap();
+        let _ = crate::intents::global().drain();
+        let (port, _) = start_loopback().expect("loopback starts");
+        let resp = ureq_get(&format!(
+            "http://127.0.0.1:{port}/auth/callbackXYZ?code=abc&state=def"
+        ));
+        assert_eq!(resp.0, 404, "suffix path must not be treated as a callback");
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !crate::intents::global()
+                .drain()
+                .iter()
+                .any(|i| matches!(i, NativeIntent::OAuthCallback { .. })),
+            "no oauth intent from a rejected path"
+        );
+    }
+
+    #[test]
+    fn loopback_connection_deadline_is_total() {
+        let _serial = LOOPBACK_TEST_LOCK.lock().unwrap();
+        // trickle one byte every 2 s: per-read timeouts never fire, so only
+        // the 5 s total deadline can end the connection
+        let (port, _) = start_loopback().expect("loopback starts");
+        let start = std::time::Instant::now();
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut closed_at = None;
+        for _ in 0..8 {
+            if std::io::Write::write_all(&mut s, b"G").is_err() {
+                closed_at = Some(start.elapsed());
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            let mut buf = [0u8; 16];
+            // a nonblocking-ish probe: once the server closed, reads return 0
+            if std::io::Read::read(&mut s, &mut buf)
+                .map(|n| n == 0)
+                .unwrap_or(true)
+            {
+                closed_at = Some(start.elapsed());
+                break;
+            }
+        }
+        let elapsed = closed_at.expect("server must close the trickling connection");
+        assert!(
+            elapsed < Duration::from_secs(9),
+            "total deadline did not apply ({elapsed:?})"
+        );
+    }
+
     #[test]
     fn loopback_end_to_end_real_sockets() {
+        let _serial = LOOPBACK_TEST_LOCK.lock().unwrap();
         // use a fresh queue guard: drain anything buffered from other tests first
         let _ = crate::intents::global().drain();
         let (port, redirect) = start_loopback().expect("loopback starts");

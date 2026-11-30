@@ -38,6 +38,8 @@ extern "C" {
 
 extern "C" {
     fn CFRelease(cf: CFTypeRef);
+    static kCFBooleanTrue: CFTypeRef;
+    fn CFNumberGetValue(number: CFTypeRef, type_: i32, out: *mut c_void) -> bool;
 }
 
 pub fn is_process_trusted() -> bool {
@@ -234,6 +236,106 @@ pub fn capture_selected_text() -> AxCapture {
     })();
 
     AxCapture { text, anchor }
+}
+
+fn attr_bool(element: AXUIElementRef, attr: &str) -> Option<bool> {
+    let key = cfstr(attr);
+    let guard = copy_attr(element, &key)?;
+    // AXEnabled is a CFBoolean; compare against the true singleton
+    let ptr = unsafe { kCFBooleanTrue };
+    Some(guard.0 == ptr)
+}
+
+fn attr_i64(element: AXUIElementRef, attr: &str) -> Option<i64> {
+    let key = cfstr(attr);
+    let guard = copy_attr(element, &key)?;
+    let mut out: i64 = 0;
+    // 9 = kCFNumberSInt64Type
+    if unsafe { CFNumberGetValue(guard.0, 9, &mut out as *mut i64 as *mut c_void) } {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn attr_element(element: AXUIElementRef, attr: &str) -> Option<CfGuard> {
+    let key = cfstr(attr);
+    copy_attr(element, &key)
+}
+
+extern "C" {
+    fn CFArrayGetCount(arr: CFTypeRef) -> isize;
+    fn CFArrayGetValueAtIndex(arr: CFTypeRef, idx: isize) -> *const c_void;
+}
+
+/// Borrowed children of an AX element. The returned pointers are non-owning:
+/// they stay valid as long as `parent_array_guard` (the retained AXChildren
+/// array) is alive, which the walk guarantees by keeping the guard on the
+/// stack for the whole recursion.
+fn child_elements(parent_array_guard: &CfGuard, out: &mut Vec<AXUIElementRef>) {
+    let count = unsafe { CFArrayGetCount(parent_array_guard.0) };
+    for i in 0..count.min(500) {
+        let child = unsafe { CFArrayGetValueAtIndex(parent_array_guard.0, i) };
+        if !child.is_null() {
+            out.push(child as AXUIElementRef);
+        }
+    }
+}
+
+const MAX_MENU_ITEMS: usize = 400;
+const MAX_MENU_DEPTH: usize = 3;
+
+fn menu_walk_has_copy(element: AXUIElementRef, depth: usize, budget: &mut usize) -> bool {
+    if depth > MAX_MENU_DEPTH || *budget == 0 {
+        return false;
+    }
+    let key = cfstr("AXChildren");
+    let Some(arr) = copy_attr(element, &key) else {
+        return false;
+    };
+    let mut kids = Vec::new();
+    child_elements(&arr, &mut kids);
+    for child in kids {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        // menu items live below the menu bar itself (depth >= 1)
+        if depth >= 1 {
+            if let Some(cmd) = attr_string(child, "AXMenuItemCmdChar") {
+                if cmd == "C" {
+                    let mods = attr_i64(child, "AXMenuItemCmdModifiers").unwrap_or(-1);
+                    let enabled = attr_bool(child, "AXEnabled").unwrap_or(false);
+                    if mods == 0 && enabled {
+                        return true;
+                    }
+                }
+            }
+        }
+        if menu_walk_has_copy(child, depth + 1, budget) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the frontmost application's menu bar has an enabled Copy item
+/// (⌘C, no extra modifiers). False on any AX error or when not found.
+pub fn copy_menu_enabled() -> bool {
+    let sys = unsafe { AXUIElementCreateSystemWide() };
+    if sys.is_null() {
+        return false;
+    }
+    let sys_guard = CfGuard(sys);
+    let key = cfstr("AXFocusedApplication");
+    let Some(app) = copy_attr(sys_guard.0, &key) else {
+        return false;
+    };
+    let Some(menubar) = attr_element(app.0, "AXMenuBar") else {
+        return false;
+    };
+    let mut budget = MAX_MENU_ITEMS;
+    menu_walk_has_copy(menubar.0, 0, &mut budget)
 }
 
 #[cfg(test)]

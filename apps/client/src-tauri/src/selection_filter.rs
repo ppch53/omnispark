@@ -26,6 +26,20 @@ pub const BUILTIN_BLACKLIST: &[&str] = &[
     "com.lastpass.LastPass",
 ];
 
+/// bundle ids where ⌘C does not copy text (Finder copies files)
+pub const CLIPBOARD_FALLBACK_DENYLIST: &[&str] = &["com.apple.finder"];
+
+/// Pure decision for the clipboard fallback (§13): the frontmost app must not
+/// be denylisted and its menu bar must expose an enabled Copy item.
+pub fn clipboard_fallback_allowed(bundle_id: Option<&str>, copy_menu_enabled: bool) -> bool {
+    if let Some(b) = bundle_id {
+        if CLIPBOARD_FALLBACK_DENYLIST.iter().any(|d| d == &b) {
+            return false;
+        }
+    }
+    copy_menu_enabled
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
     Disabled,
@@ -44,6 +58,7 @@ pub enum FilterOutcome {
     Accept { text: String, truncated: bool },
 }
 
+#[derive(Clone, Copy)]
 pub struct FilterInput<'a> {
     pub enabled: bool,
     pub ax_trusted: bool,
@@ -208,6 +223,15 @@ mod tests {
         let blacklist = ["editor".to_string()];
         i.user_blacklist = &blacklist;
         assert_eq!(filter(&i), FilterOutcome::Reject(RejectReason::Blacklisted));
+    }
+
+    #[test]
+    fn clipboard_fallback_gates() {
+        use super::clipboard_fallback_allowed;
+        assert!(!clipboard_fallback_allowed(Some("com.apple.finder"), true));
+        assert!(!clipboard_fallback_allowed(Some("com.example.app"), false));
+        assert!(clipboard_fallback_allowed(Some("com.example.app"), true));
+        assert!(clipboard_fallback_allowed(None, true));
     }
 
     #[test]

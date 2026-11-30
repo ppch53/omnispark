@@ -44,10 +44,14 @@ impl Vault {
         }
     }
 
-    fn load_map(&self) -> Result<BTreeMap<String, String>, NativeError> {
-        let mut cache = self.cache.lock().expect("vault cache poisoned");
-        if let Some(map) = cache.as_ref() {
-            return Ok(map.clone());
+    /// Load the backend blob into the cache if it isn't there yet.
+    /// Caller must hold the cache lock.
+    fn ensure_cache(
+        &self,
+        cache: &mut Option<BTreeMap<String, String>>,
+    ) -> Result<(), NativeError> {
+        if cache.is_some() {
+            return Ok(());
         }
         let map = match self.backend.read()? {
             None => BTreeMap::new(),
@@ -59,24 +63,47 @@ impl Vault {
                 }
             },
         };
-        *cache = Some(map.clone());
-        Ok(map)
+        *cache = Some(map);
+        Ok(())
     }
 
-    fn store_map(&self, map: &BTreeMap<String, String>) -> Result<(), NativeError> {
-        let blob = serde_json::to_string(map)
+    /// Write the blob and update the cache on success. Caller must hold the
+    /// cache lock; on write failure the cache is left untouched, which is
+    /// what implements revert-on-failure.
+    fn store_locked(
+        &self,
+        cache: &mut Option<BTreeMap<String, String>>,
+        map: BTreeMap<String, String>,
+    ) -> Result<(), NativeError> {
+        let blob = serde_json::to_string(&map)
             .map_err(|_| NativeError::internal("vault serialization failed"))?;
         if blob.len() > MAX_BLOB_BYTES {
             return Err(NativeError::invalid_state("vault blob exceeds 1 MiB"));
         }
         self.backend.write(&blob)?;
-        let mut cache = self.cache.lock().expect("vault cache poisoned");
-        *cache = Some(map.clone());
+        *cache = Some(map);
         Ok(())
     }
 
+    /// Read-modify-write under a single held lock so concurrent mutations
+    /// from the main and selection webviews can't lose updates.
+    fn mutate(
+        &self,
+        f: impl FnOnce(&mut BTreeMap<String, String>) -> Result<bool, NativeError>,
+    ) -> Result<(), NativeError> {
+        let mut cache = self.cache.lock().expect("vault cache poisoned");
+        self.ensure_cache(&mut cache)?;
+        let mut map = cache.as_ref().expect("cache just ensured").clone();
+        if !f(&mut map)? {
+            return Ok(()); // no change needed
+        }
+        self.store_locked(&mut cache, map)
+    }
+
     pub fn load(&self) -> Result<BTreeMap<String, String>, NativeError> {
-        self.load_map()
+        let mut cache = self.cache.lock().expect("vault cache poisoned");
+        self.ensure_cache(&mut cache)?;
+        Ok(cache.as_ref().expect("cache just ensured").clone())
     }
 
     pub fn set(&self, key: &str, value: &str) -> Result<(), NativeError> {
@@ -88,36 +115,37 @@ impl Vault {
         if value.len() > MAX_VALUE_BYTES {
             return Err(NativeError::invalid_state("vault value exceeds 64 KiB"));
         }
-        let mut map = self.load_map()?;
-        if !map.contains_key(key) && map.len() >= MAX_ENTRIES {
-            return Err(NativeError::invalid_state("vault is full (256 entries)"));
-        }
-        map.insert(key.to_string(), value.to_string());
-        self.store_map(&map)
+        self.mutate(|map| {
+            if !map.contains_key(key) && map.len() >= MAX_ENTRIES {
+                return Err(NativeError::invalid_state("vault is full (256 entries)"));
+            }
+            map.insert(key.to_string(), value.to_string());
+            Ok(true)
+        })
     }
 
     pub fn remove(&self, key: &str) -> Result<(), NativeError> {
-        let mut map = self.load_map()?;
-        if map.remove(key).is_none() {
-            return Ok(()); // removing an absent key is a no-op success
-        }
-        self.store_map(&map)
+        self.mutate(|map| {
+            // removing an absent key is a no-op success
+            Ok(map.remove(key).is_some())
+        })
     }
 
     pub fn clear_prefix(&self, prefix: &str) -> Result<(), NativeError> {
-        let mut map = self.load_map()?;
-        let keys: Vec<String> = map
-            .keys()
-            .filter(|k| k.starts_with(prefix))
-            .cloned()
-            .collect();
-        if keys.is_empty() {
-            return Ok(());
-        }
-        for k in keys {
-            map.remove(&k);
-        }
-        self.store_map(&map)
+        self.mutate(|map| {
+            let keys: Vec<String> = map
+                .keys()
+                .filter(|k| k.starts_with(prefix))
+                .cloned()
+                .collect();
+            if keys.is_empty() {
+                return Ok(false);
+            }
+            for k in keys {
+                map.remove(&k);
+            }
+            Ok(true)
+        })
     }
 }
 
@@ -210,6 +238,26 @@ mod tests {
         let map = v.load().unwrap();
         assert!(!map.contains_key("tok.b"));
         assert_eq!(map.get("other").map(String::as_str), Some("3"));
+    }
+
+    #[test]
+    fn concurrent_sets_no_lost_updates() {
+        use std::sync::Arc;
+        let v = Arc::new(vault());
+        let mut handles = vec![];
+        for t in 0..8 {
+            let vc = v.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25 {
+                    vc.set(&format!("t{t}.k{i}"), "x").unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let map = v.load().unwrap();
+        assert_eq!(map.len(), 200);
     }
 
     #[test]

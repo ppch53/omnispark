@@ -76,7 +76,10 @@ pub fn apply_config(app: &AppHandle) -> Result<(), NativeError> {
             let shortcut: tauri_plugin_global_shortcut::Shortcut = acc.parse().map_err(|_| {
                 NativeError::invalid_state("globalShortcut is not a valid accelerator")
             })?;
-            gs.on_shortcut(shortcut, |_, _, _| {
+            gs.on_shortcut(shortcut, |_, _, event| {
+                if event.state != tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                    return;
+                }
                 let (x, y) = current_mouse_location();
                 send(WorkerMsg::Candidate(Candidate {
                     kind: TriggerKind::Shortcut,
@@ -202,7 +205,9 @@ fn run_capture(app: &AppHandle, cand: Candidate) {
     let capture = ax::capture_selected_text();
     let raw_text = capture.text.clone().unwrap_or_default();
 
-    let input = FilterInput {
+    // one base input — the text-independent facts are collected exactly once;
+    // variants are derived with struct-update syntax (FilterInput is Copy)
+    let base = FilterInput {
         enabled: cfg.enabled,
         ax_trusted: ax::is_process_trusted(),
         frontmost_is_self: front.pid == own_pid,
@@ -212,44 +217,45 @@ fn run_capture(app: &AppHandle, cand: Candidate) {
         focused_role: role.as_deref(),
         focused_subrole: subrole.as_deref(),
         user_blacklist: &cfg.app_blacklist,
+        raw_text: "",
+        min_chars: 1,
+    };
+
+    let input = FilterInput {
         raw_text: &raw_text,
         min_chars: cfg.min_chars as usize,
+        ..base
     };
 
     let (text, truncated, method) = match filter(&input) {
         FilterOutcome::Accept { text, truncated } => (text, truncated, SelectionMethod::Ax),
         FilterOutcome::Reject(_) => {
-            // clipboard fallback — only when AX yielded no text and the gates
-            // that are independent of the text itself pass
+            // clipboard fallback — only when AX yielded no text, the
+            // text-independent gates pass, and the §13 clipboard gates hold
+            // (not denylisted, enabled Copy menu item)
             let pre_input = FilterInput {
-                raw_text: "x", // non-empty so text-dependent checks pass
-                min_chars: 1,
-                ..FilterInput {
-                    enabled: cfg.enabled,
-                    ax_trusted: ax::is_process_trusted(),
-                    frontmost_is_self: front.pid == own_pid,
-                    bundle_id: front.bundle_id.as_deref(),
-                    app_name: front.name.as_deref(),
-                    secure_input_enabled: ax::secure_input_enabled(),
-                    focused_role: role.as_deref(),
-                    focused_subrole: subrole.as_deref(),
-                    user_blacklist: &cfg.app_blacklist,
-                    raw_text: "x",
-                    min_chars: 1,
-                }
-            };
+                raw_text: "x",
+                ..base
+            }; // non-empty so text checks pass
             if matches!(filter(&pre_input), FilterOutcome::Reject(_)) {
                 return;
             }
             if !capture.text.as_deref().unwrap_or("").trim().is_empty() {
                 return; // AX had text but it was filtered out — no clipboard fallback
             }
+            if !crate::selection_filter::clipboard_fallback_allowed(
+                front.bundle_id.as_deref(),
+                ax::copy_menu_enabled(),
+            ) {
+                return;
+            }
             let pb = pasteboard::NsPasteboardImpl::new();
             let copied = copy_selection(&pb, pasteboard::post_copy, std::thread::sleep);
             let Some(copied_text) = copied else { return };
             let input2 = FilterInput {
                 raw_text: &copied_text,
-                ..input
+                min_chars: cfg.min_chars as usize,
+                ..base
             };
             match filter(&input2) {
                 FilterOutcome::Accept { text, truncated } => {

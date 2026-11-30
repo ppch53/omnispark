@@ -272,7 +272,6 @@ pub enum Platform {
     Ios,
     Android,
     Windows,
-    Linux,
     Web,
 }
 

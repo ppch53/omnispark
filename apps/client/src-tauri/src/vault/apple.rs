@@ -6,7 +6,7 @@
 //! upgrades (no data-protection keychain, which would need a team-id).
 
 use security_framework::passwords::{
-    delete_generic_password, get_generic_password, set_generic_password,
+    delete_generic_password, get_generic_password, set_generic_password_options, PasswordOptions,
 };
 
 use super::{NativeError, VaultBackend};
@@ -49,14 +49,15 @@ impl VaultBackend for AppleBackend {
     }
 
     fn write(&self, blob: &str) -> Result<(), NativeError> {
-        // set_generic_password updates in place when the item exists, so a
-        // pre-delete is only needed to clear a stale item on class mismatch;
-        // try the direct write first and fall back to delete+write.
-        match set_generic_password(SERVICE, ACCOUNT, blob.as_bytes()) {
+        // set_generic_password_options updates in place when the item exists,
+        // so a pre-delete is only needed on class mismatch; direct write first,
+        // then delete+write. The accessibility attribute applies to both the
+        // create and the update path because it rides on the query attributes.
+        match write_once(blob) {
             Ok(()) => Ok(()),
             Err(first) => {
                 let _ = delete_generic_password(SERVICE, ACCOUNT);
-                set_generic_password(SERVICE, ACCOUNT, blob.as_bytes()).map_err(|e| {
+                write_once(blob).map_err(|e| {
                     NativeError::internal(format!(
                         "keychain write failed (status {}, retry status {})",
                         first.code(),
@@ -66,4 +67,38 @@ impl VaultBackend for AppleBackend {
             }
         }
     }
+}
+
+fn options() -> PasswordOptions {
+    // mutated only on iOS (accessibility attribute push)
+    #[allow(unused_mut)]
+    let mut opts = PasswordOptions::new_generic_password(SERVICE, ACCOUNT);
+    #[cfg(target_os = "ios")]
+    {
+        // iOS: AfterFirstUnlockThisDeviceOnly — never synced, never backed up.
+        // security-framework has no typed setter for kSecAttrAccessible, so we
+        // push the raw attribute pair onto the (deprecated but public) query.
+        use core_foundation::base::TCFType;
+        use core_foundation::string::CFString;
+        use security_framework_sys::access_control::kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+        // security-framework-sys does not expose kSecAttrAccessible; it is a
+        // stable CFString constant exported by the Security framework
+        use core_foundation::string::CFStringRef;
+        extern "C" {
+            static kSecAttrAccessible: CFStringRef;
+        }
+        #[allow(deprecated)]
+        opts.query.push((
+            unsafe { CFString::wrap_under_get_rule(kSecAttrAccessible) },
+            unsafe {
+                CFString::wrap_under_get_rule(kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
+            }
+            .into_CFType(),
+        ));
+    }
+    opts
+}
+
+fn write_once(blob: &str) -> Result<(), security_framework::base::Error> {
+    set_generic_password_options(blob.as_bytes(), options())
 }

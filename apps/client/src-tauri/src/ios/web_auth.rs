@@ -14,6 +14,34 @@ use objc2_ui_kit::{UIApplication, UIWindow};
 use crate::ipc::{NativeError, NativeIntent, OAuthCallbackEvent};
 use crate::{intents, oauth};
 
+// The session and its presentation-context provider must stay alive until the
+// completion handler fires: the provider property is weak and the session
+// invalidates itself when deallocated. Kept in a static slot installed on the
+// main thread; the completion handler releases it. A new open() cancels and
+// releases any in-flight session first.
+struct InFlight {
+    session: Retained<ASWebAuthenticationSession>,
+    // never read — retention only, the provider property is weak
+    #[allow(dead_code)]
+    provider: Retained<ContextProvider>,
+}
+
+static IN_FLIGHT: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+
+// safety: only ever dereferenced on the main thread — installation, cancel
+// and release all happen inside main-thread closures, and ASWebAuthenticationSession
+// is documented as main-thread-only
+fn install_inflight(pair: Box<InFlight>) -> usize {
+    let raw = Box::into_raw(pair);
+    *IN_FLIGHT.lock().expect("in-flight lock poisoned") = Some(raw as usize);
+    raw as usize
+}
+
+fn take_inflight() -> Option<Box<InFlight>> {
+    let raw = IN_FLIGHT.lock().expect("in-flight lock poisoned").take()?;
+    Some(unsafe { Box::from_raw(raw as *mut InFlight) })
+}
+
 define_class!(
     // Presentation-context provider returning the key window. The formal
     // protocol method is only generated for macOS in objc2-authentication-services
@@ -38,11 +66,11 @@ fn key_window() -> *mut UIWindow {
     let Some(mtm) = MainThreadMarker::new() else {
         return std::ptr::null_mut();
     };
-    let app = unsafe { UIApplication::sharedApplication(mtm) };
+    let app = UIApplication::sharedApplication(mtm);
     // iOS 15+: walk connected scenes for the foreground key window
-    let scenes = unsafe { app.connectedScenes() };
+    let scenes = app.connectedScenes();
     for scene in scenes.iter() {
-        if !unsafe { scene.isKindOfClass(objc2_ui_kit::UIWindowScene::class()) } {
+        if !scene.isKindOfClass(objc2_ui_kit::UIWindowScene::class()) {
             continue;
         }
         // safety: just checked the class
@@ -73,6 +101,10 @@ pub fn open(url: &str) -> Result<(), NativeError> {
 
     let block: RcBlock<dyn Fn(*mut NSURL, *mut NSError)> =
         RcBlock::new(|callback: *mut NSURL, _error: *mut NSError| {
+            // release the retained session + provider; runs on the main thread
+            crate::ios::dispatch_main_ios(|| {
+                drop(take_inflight());
+            });
             if !callback.is_null() {
                 let url_ref = unsafe { &*callback };
                 if let Some(s) = url_ref.absoluteString() {
@@ -106,10 +138,10 @@ pub fn open(url: &str) -> Result<(), NativeError> {
 
     crate::ios::dispatch_main_ios(move || {
         let block = unsafe { Box::from_raw(block_raw as *mut SendBlock) }.0;
-        let ns_url = NSURL::URLWithString(&NSString::from_str(&url))
-            .expect("validated before dispatch");
+        let ns_url =
+            NSURL::URLWithString(&NSString::from_str(&url)).expect("validated before dispatch");
         let scheme = NSString::from_str(oauth::CUSTOM_SCHEME);
-        let mtm = MainThreadMarker::new().expect("dispatch_main_ios runs on the main thread");
+        let _mtm = MainThreadMarker::new().expect("dispatch_main_ios runs on the main thread");
         let session = unsafe {
             #[allow(deprecated)]
             ASWebAuthenticationSession::initWithURL_callbackURLScheme_completionHandler(
@@ -131,10 +163,15 @@ pub fn open(url: &str) -> Result<(), NativeError> {
                     >),
             ));
         }
+        // cancel any in-flight session before replacing it
+        if let Some(prev) = take_inflight() {
+            unsafe { prev.session.cancel() };
+        }
+        install_inflight(Box::new(InFlight {
+            session: session.clone(),
+            provider,
+        }));
         unsafe { session.start() };
-        // deliberately leak the session until completion — the session
-        // invalidates itself if deallocated while the flow is running
-        std::mem::forget(session);
     });
     Ok(())
 }

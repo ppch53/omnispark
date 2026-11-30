@@ -70,6 +70,10 @@ impl Pasteboard for NsPasteboardImpl {
         let snap = snapshot.clone();
         with_pasteboard(move |pb| {
             pb.clearContents();
+            // build every item first, then write them all in one writeObjects
+            // call so the pasteboard contents change atomically
+            let mut protos: Vec<&ProtocolObject<dyn NSPasteboardWriting>> = Vec::new();
+            let mut items: Vec<objc2::rc::Retained<objc2_app_kit::NSPasteboardItem>> = Vec::new();
             for item_types in &snap.items {
                 let item = objc2_app_kit::NSPasteboardItem::new();
                 for (uti, data) in item_types {
@@ -77,14 +81,12 @@ impl Pasteboard for NsPasteboardImpl {
                     let ns_data = NSData::from_vec(data.clone());
                     item.setData_forType(&ns_data, &ns_str);
                 }
-                // NSPasteboardItem implements NSPasteboardWriting; the array
-                // element type conversion is a no-op at runtime
-                let proto: &ProtocolObject<dyn NSPasteboardWriting> = unsafe {
-                    &*(&*item as *const objc2_app_kit::NSPasteboardItem
-                        as *const ProtocolObject<dyn NSPasteboardWriting>)
-                };
-                pb.writeObjects(&NSArray::from_slice(&[proto]));
+                items.push(item);
             }
+            for item in &items {
+                protos.push(ProtocolObject::from_ref(&**item));
+            }
+            pb.writeObjects(&NSArray::from_slice(&protos));
         });
     }
 

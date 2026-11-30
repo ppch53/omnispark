@@ -45,7 +45,7 @@ pub fn capabilities(app_version: String, os_version: String) -> PlatformCapabili
     #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
     {
         PlatformCapabilities {
-            platform: Platform::Linux,
+            platform: Platform::Web,
             supports_global_selection: false,
             supports_floating_mini_toolbar: false,
             supports_process_text_menu: false,
@@ -69,7 +69,7 @@ pub fn host_os_version() -> String {
     }
     #[cfg(target_os = "android")]
     {
-        return crate::android::os_version_string();
+        crate::android::os_version_string()
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
     {

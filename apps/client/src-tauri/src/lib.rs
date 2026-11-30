@@ -68,18 +68,35 @@ impl intents::WakeSink for TauriWakeSink {
     }
 }
 
-pub fn handle_incoming_url(app: &tauri::AppHandle, url: &str) {
+pub fn handle_incoming_url(url: &str) {
     let host = public_host();
     if oauth::handle_callback_url(url, host.as_deref()) {
         return;
     }
     log::warn!("ignoring deep link with unexpected shape");
-    let _ = app;
+}
+
+fn log_targets() -> Vec<tauri_plugin_log::Target> {
+    // §13: Stdout + LogDir on every platform (the plugin has no OsLog/Logcat
+    // target kinds in 2.10.x; on mobile stdout is captured by the platform
+    // logging facilities).
+    vec![
+        tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
+        tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir { file_name: None }),
+    ]
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
+        .plugin(
+            tauri_plugin_log::Builder::new()
+                .level(log::LevelFilter::Info)
+                .targets(log_targets())
+                .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepOne)
+                .max_file_size(1024 * 1024)
+                .build(),
+        )
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init());
 
@@ -88,6 +105,9 @@ pub fn run() {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+
+    #[cfg(target_os = "android")]
+    let builder = crate::android::register(builder);
 
     builder
         .invoke_handler(tauri::generate_handler![
@@ -122,15 +142,15 @@ pub fn run() {
             }));
 
             // deep links: hot (on_open_url) + cold start (get_current)
-            let handle = app.handle().clone();
+            let _handle = app.handle().clone();
             app.deep_link().on_open_url(move |event| {
                 for url in event.urls() {
-                    handle_incoming_url(&handle, url.as_str());
+                    handle_incoming_url(url.as_str());
                 }
             });
             if let Ok(Some(urls)) = app.deep_link().get_current() {
                 for url in urls {
-                    handle_incoming_url(app.handle(), url.as_str());
+                    handle_incoming_url(url.as_str());
                 }
             }
 

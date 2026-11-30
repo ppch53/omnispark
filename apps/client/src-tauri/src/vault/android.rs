@@ -1,6 +1,7 @@
-//! Android backend — H1 stub. The real implementation plugs into the Kotlin
-//! `SecureVault` (Android Keystore AES-256-GCM) through the OmniNativePlugin
-//! `vaultRead`/`vaultWrite` commands in H2.
+//! Android backend: bridges to the Kotlin `SecureVault` (Android Keystore
+//! AES-256-GCM, alias `omnispark_vault_v1`, AAD `io.qzz.ppch.omnispark/vault/v1`,
+//! base64(iv || ciphertext) in private SharedPreferences `omnispark_secure`)
+//! through the OmniNativePlugin vaultRead/vaultWrite commands (§11).
 
 use super::{NativeError, VaultBackend};
 
@@ -12,15 +13,17 @@ impl AndroidBackend {
     }
 }
 
+impl Default for AndroidBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl VaultBackend for AndroidBackend {
     fn read(&self) -> Result<Option<String>, NativeError> {
-        Err(NativeError::unsupported_platform(
-            "android vault backend is not wired yet (H2)",
-        ))
+        crate::android::vault_read()
     }
-    fn write(&self, _blob: &str) -> Result<(), NativeError> {
-        Err(NativeError::unsupported_platform(
-            "android vault backend is not wired yet (H2)",
-        ))
+    fn write(&self, blob: &str) -> Result<(), NativeError> {
+        crate::android::vault_write(blob)
     }
 }

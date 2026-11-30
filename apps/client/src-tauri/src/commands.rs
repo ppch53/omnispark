@@ -37,7 +37,19 @@ pub fn get_launch_context(window: WebviewWindow) -> CmdResult<LaunchContext> {
     let mode = if cfg!(target_os = "macos") && window.label() == windows::SELECTION {
         LaunchMode::SelectionPanel
     } else {
-        launch::get()
+        #[cfg(target_os = "android")]
+        {
+            // launch mode source of truth is the Kotlin bridge (§7.3)
+            if crate::android::launch_mode_string() == "process_text_sheet" {
+                LaunchMode::ProcessTextSheet
+            } else {
+                LaunchMode::Main
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            launch::get()
+        }
     };
     Ok(LaunchContext { mode })
 }
@@ -217,12 +229,15 @@ pub fn promote_selection_to_main_window(
     }
     #[cfg(target_os = "android")]
     {
+        let _ = &window;
         launch::set(LaunchMode::Main);
     }
     #[cfg(target_os = "ios")]
     {
         let _ = window;
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = &app;
     let id = format!("open-{}", uuid::Uuid::new_v4());
     intents::global().push(NativeIntent::OpenConversation {
         id,
@@ -249,7 +264,7 @@ pub fn dismiss_android_sheet(
     };
     #[cfg(target_os = "android")]
     {
-        return crate::android::dismiss_sheet(parsed);
+        crate::android::dismiss_sheet(parsed)
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -278,8 +293,9 @@ pub fn secure_store_set(
         key: String,
         value: String,
     }
-    let parsed: SetPayload = serde_json::from_value(payload)
-        .map_err(|e| NativeError::invalid_state(format!("invalid payload: {e}")))?;
+    let parsed: SetPayload = serde_json::from_value(payload).map_err(|_| {
+        NativeError::invalid_state("invalid payload: expected { key: string, value: string }")
+    })?;
     state(&app).vault.set(&parsed.key, &parsed.value)?;
     Ok(serde_json::Value::Null)
 }
@@ -294,7 +310,7 @@ pub fn secure_store_remove(
         key: String,
     }
     let parsed: RemovePayload = serde_json::from_value(payload)
-        .map_err(|e| NativeError::invalid_state(format!("invalid payload: {e}")))?;
+        .map_err(|_| NativeError::invalid_state("invalid payload: expected { key: string }"))?;
     state(&app).vault.remove(&parsed.key)?;
     Ok(serde_json::Value::Null)
 }
@@ -330,10 +346,11 @@ pub fn open_oauth_url(
         url: String,
     }
     let parsed: OpenPayload = serde_json::from_value(payload)
-        .map_err(|e| NativeError::invalid_state(format!("invalid payload: {e}")))?;
+        .map_err(|_| NativeError::invalid_state("invalid payload: expected { url: string }"))?;
     oauth::validate_oauth_start_url(&parsed.url).map_err(NativeError::invalid_state)?;
     #[cfg(target_os = "ios")]
     {
+        let _ = &app;
         return crate::ios::web_auth::open(&parsed.url);
     }
     #[cfg(not(target_os = "ios"))]
