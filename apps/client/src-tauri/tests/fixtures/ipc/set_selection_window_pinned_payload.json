@@ -1,0 +1,11 @@
+{
+  "schema": "SetSelectionWindowPinnedPayloadSchema",
+  "valid": [
+    { "pinned": true },
+    { "pinned": false }
+  ],
+  "invalid": [
+    {},
+    { "pinned": "yes" }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "schema": "MacPermissionsSchema",
+  "valid": [
+    { "accessibility": "granted" },
+    { "accessibility": "denied" }
+  ],
+  "invalid": [
+    { "accessibility": "unknown" },
+    {}
+  ]
+}

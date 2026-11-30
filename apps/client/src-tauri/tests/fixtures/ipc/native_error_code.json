@@ -1,0 +1,5 @@
+{
+  "schema": "NativeErrorCodeSchema",
+  "valid": ["permission_denied", "unsupported_platform", "not_found", "invalid_state", "internal"],
+  "invalid": ["bogus", "", null]
+}

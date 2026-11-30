@@ -1,0 +1,21 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "selection-capability",
+  "description": "Selection panel capabilities",
+  "windows": ["selection"],
+  "platforms": ["macOS"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-get-platform-capabilities",
+    "allow-get-launch-context",
+    "allow-take-pending-native-intents",
+    "allow-get-mac-permissions",
+    "allow-expand-selection-window",
+    "allow-resize-selection-window",
+    "allow-hide-selection-window",
+    "allow-set-selection-window-pinned",
+    "allow-promote-selection-to-main-window",
+    "allow-secure-store-load"
+  ]
+}

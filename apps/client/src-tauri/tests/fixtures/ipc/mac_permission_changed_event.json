@@ -1,0 +1,10 @@
+{
+  "schema": "MacPermissionChangedEventSchema",
+  "valid": [
+    { "accessibility": "granted" },
+    { "accessibility": "denied" }
+  ],
+  "invalid": [
+    { "accessibility": "unknown" }
+  ]
+}

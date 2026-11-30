@@ -1,0 +1,10 @@
+{
+  "schema": "DismissAndroidSheetPayloadSchema",
+  "valid": [
+    {},
+    { "replacementText": "done" }
+  ],
+  "invalid": [
+    { "replacementText": 42 }
+  ]
+}

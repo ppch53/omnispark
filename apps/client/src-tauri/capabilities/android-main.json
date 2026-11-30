@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "android-main-capability",
+  "description": "Android main window capabilities (process-text 续聊 promote)",
+  "windows": ["main"],
+  "platforms": ["android"],
+  "permissions": [
+    "allow-promote-selection-to-main-window"
+  ]
+}

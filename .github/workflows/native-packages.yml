@@ -1,0 +1,336 @@
+name: Native packages
+
+# macOS .dmg (non-sandboxed), Android .apk and unsigned single-bundle-id iOS .ipa (SideStore).
+# - workflow_dispatch / tag v*: release builds; PUBLIC_ORIGIN must be configured; signing secrets
+#   are used when present (ad-hoc / debug-key fallback otherwise); tags also create a draft release.
+# - pull_request touching the native layer: verification builds with a placeholder origin, never
+#   signed with repository secrets, artifacts only.
+#
+# Repository variables (or secrets of the same name): PUBLIC_ORIGIN, optional VITE_API_BASE_URL
+# (defaults to PUBLIC_ORIGIN), R2_UPLOAD_ORIGIN, OMNISPARK_CSP_CONNECT_EXTRA (comma-separated origins).
+# Optional secrets: MACOS_CERTIFICATE_P12_BASE64, MACOS_CERTIFICATE_PASSWORD, MACOS_SIGNING_IDENTITY
+# (fixed self-signed code-signing certificate, keeps the designated requirement stable across
+# upgrades so macOS keeps the Accessibility grant and keychain ACL); ANDROID_KEYSTORE_BASE64,
+# ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "apps/client/src-tauri/**"
+      - "apps/client/package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/native-packages.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-packages-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PNPM_VERSION: "12.23.0"
+  NODE_VERSION: "22"
+  RUST_TOOLCHAIN: "1.99.1"
+  VITE_USE_MOCK: "false"
+  R2_UPLOAD_ORIGIN: ${{ vars.R2_UPLOAD_ORIGIN }}
+  OMNISPARK_CSP_CONNECT_EXTRA: ${{ vars.OMNISPARK_CSP_CONNECT_EXTRA }}
+
+jobs:
+  macos:
+    name: macOS dmg
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      MAC_TARGET: ${{ github.event_name == 'pull_request' && 'aarch64-apple-darwin' || 'universal-apple-darwin' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/client/src-tauri -> target
+          key: macos-${{ env.MAC_TARGET }}
+      - name: Resolve PUBLIC_ORIGIN
+        env:
+          VAR_PUBLIC_ORIGIN: ${{ vars.PUBLIC_ORIGIN }}
+          SECRET_PUBLIC_ORIGIN: ${{ secrets.PUBLIC_ORIGIN }}
+          VAR_API_BASE: ${{ vars.VITE_API_BASE_URL }}
+          SECRET_API_BASE: ${{ secrets.VITE_API_BASE_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          origin="${VAR_PUBLIC_ORIGIN:-$SECRET_PUBLIC_ORIGIN}"
+          if [ -z "$origin" ]; then
+            if [ "$EVENT_NAME" != "pull_request" ]; then
+              echo "::error::Configure the PUBLIC_ORIGIN repository variable (or secret) before building release packages"
+              exit 1
+            fi
+            origin="https://chat.example.com"
+            echo "::notice::PUBLIC_ORIGIN not configured; verification build uses a placeholder origin"
+          fi
+          echo "PUBLIC_ORIGIN=$origin" >> "$GITHUB_ENV"
+          echo "VITE_API_BASE_URL=${VAR_API_BASE:-${SECRET_API_BASE:-$origin}}" >> "$GITHUB_ENV"
+      - name: Generate the PUBLIC_ORIGIN config overlay (CSP + deep links)
+        run: node apps/client/src-tauri/scripts/gen-public-config.mjs
+      - name: Build
+        env:
+          APPLE_CERTIFICATE: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERTIFICATE_P12_BASE64 || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ github.event_name != 'pull_request' && secrets.MACOS_SIGNING_IDENTITY || '' }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY
+            echo "::notice::No signing certificate configured; the bundle is ad-hoc signed"
+          fi
+          pnpm --filter @omnispark/client tauri build --ci --target "$MAC_TARGET" --bundles app,dmg \
+            --config src-tauri/tauri.public.conf.json
+      - name: Verify bundle
+        run: |
+          bundle="apps/client/src-tauri/target/$MAC_TARGET/release/bundle"
+          app="$bundle/macos/OmniSpark.app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = "io.qzz.ppch.omnispark"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' "$app/Contents/Info.plist"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dvv "$app" 2>&1 | grep -E '^(Identifier|Authority|Signature|TeamIdentifier|CDHash)=' || true
+          echo "Designated requirement:"; codesign -dr - "$app" 2>&1 | tail -n 1
+          lipo -info "$app/Contents/MacOS/omnispark"
+          mkdir -p dist-native
+          cp "$bundle"/dmg/*.dmg dist-native/
+          ls -l dist-native
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: omnispark-macos
+          path: dist-native/*.dmg
+          if-no-files-found: error
+
+  android:
+    name: Android apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ANDROID_NDK_VERSION: "30.0.16248370"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: pnpm install --frozen-lockfile
+      - name: Android SDK packages
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" --install "platforms;android-37.0" "build-tools;37.0.0" "ndk;$ANDROID_NDK_VERSION" > /dev/null
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustup target add aarch64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/client/src-tauri -> target
+          key: android
+      - name: Resolve PUBLIC_ORIGIN
+        env:
+          VAR_PUBLIC_ORIGIN: ${{ vars.PUBLIC_ORIGIN }}
+          SECRET_PUBLIC_ORIGIN: ${{ secrets.PUBLIC_ORIGIN }}
+          VAR_API_BASE: ${{ vars.VITE_API_BASE_URL }}
+          SECRET_API_BASE: ${{ secrets.VITE_API_BASE_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          origin="${VAR_PUBLIC_ORIGIN:-$SECRET_PUBLIC_ORIGIN}"
+          if [ -z "$origin" ]; then
+            if [ "$EVENT_NAME" != "pull_request" ]; then
+              echo "::error::Configure the PUBLIC_ORIGIN repository variable (or secret) before building release packages"
+              exit 1
+            fi
+            origin="https://chat.example.com"
+            echo "::notice::PUBLIC_ORIGIN not configured; verification build uses a placeholder origin"
+          fi
+          echo "PUBLIC_ORIGIN=$origin" >> "$GITHUB_ENV"
+          echo "VITE_API_BASE_URL=${VAR_API_BASE:-${SECRET_API_BASE:-$origin}}" >> "$GITHUB_ENV"
+      - name: Generate the PUBLIC_ORIGIN config overlay (CSP + deep links)
+        run: node apps/client/src-tauri/scripts/gen-public-config.mjs
+      - name: Signing key
+        env:
+          KEYSTORE_BASE64: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
+          KEYSTORE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          KEY_ALIAS: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEY_ALIAS || '' }}
+          KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEY_PASSWORD || '' }}
+        run: |
+          # pin the Android user home: AGP otherwise resolves it via XDG_CONFIG_HOME on the runner
+          android_user_home="$HOME/.android"
+          echo "ANDROID_USER_HOME=$android_user_home" >> "$GITHUB_ENV"
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ]; then
+            keystore="$RUNNER_TEMP/omnispark-release.jks"
+            umask 077
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+            {
+              echo "storeFile=$keystore"
+              echo "storePassword=$KEYSTORE_PASSWORD"
+              echo "keyAlias=$KEY_ALIAS"
+              echo "keyPassword=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+            } > apps/client/src-tauri/gen/android/keystore.properties
+            echo "Release keystore configured"
+          else
+            # no release key: release build is signed with the Android debug key (installable test build)
+            mkdir -p "$android_user_home"
+            if [ ! -f "$android_user_home/debug.keystore" ]; then
+              keytool -genkeypair -keystore "$android_user_home/debug.keystore" -storepass android \
+                -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US" > /dev/null
+            fi
+            echo "::notice::No release keystore configured; the APK is signed with a debug key"
+          fi
+      - name: Build
+        run: |
+          pnpm --filter @omnispark/client tauri android build --ci --apk --target aarch64 \
+            --config src-tauri/tauri.public.conf.json
+      - name: Remove signing material
+        if: always()
+        run: rm -f "$RUNNER_TEMP/omnispark-release.jks" apps/client/src-tauri/gen/android/keystore.properties
+      - name: Verify APK
+        run: |
+          apk=$(find apps/client/src-tauri/gen/android/app/build/outputs/apk/universal/release -name "*.apk" | head -n 1)
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          "$tools/aapt2" dump badging "$apk" | grep -E "^package: name='io.qzz.ppch.omnispark'"
+          "$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk" | grep -E 'PROCESS_TEXT|ProcessText|autoVerify|scheme|host|pathPrefix|allowBackup'
+          echo "Signing certificate (SHA-256 is what ANDROID_APP_LINK_SHA256 on the server must list):"
+          "$tools/apksigner" verify --print-certs "$apk" | grep -E 'SHA-256|DN'
+          mkdir -p dist-native
+          cp "$apk" dist-native/OmniSpark-android-arm64.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: omnispark-android
+          path: dist-native/*.apk
+          if-no-files-found: error
+
+  ios:
+    name: iOS ipa (unsigned, SideStore)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustup target add aarch64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/client/src-tauri -> target
+          key: ios
+      - name: Resolve PUBLIC_ORIGIN
+        env:
+          VAR_PUBLIC_ORIGIN: ${{ vars.PUBLIC_ORIGIN }}
+          SECRET_PUBLIC_ORIGIN: ${{ secrets.PUBLIC_ORIGIN }}
+          VAR_API_BASE: ${{ vars.VITE_API_BASE_URL }}
+          SECRET_API_BASE: ${{ secrets.VITE_API_BASE_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          origin="${VAR_PUBLIC_ORIGIN:-$SECRET_PUBLIC_ORIGIN}"
+          if [ -z "$origin" ]; then
+            if [ "$EVENT_NAME" != "pull_request" ]; then
+              echo "::error::Configure the PUBLIC_ORIGIN repository variable (or secret) before building release packages"
+              exit 1
+            fi
+            origin="https://chat.example.com"
+            echo "::notice::PUBLIC_ORIGIN not configured; verification build uses a placeholder origin"
+          fi
+          echo "PUBLIC_ORIGIN=$origin" >> "$GITHUB_ENV"
+          echo "VITE_API_BASE_URL=${VAR_API_BASE:-${SECRET_API_BASE:-$origin}}" >> "$GITHUB_ENV"
+      - name: Generate the PUBLIC_ORIGIN config overlay (CSP + deep links)
+        run: node apps/client/src-tauri/scripts/gen-public-config.mjs
+      - name: Build (unsigned archive)
+        run: |
+          pnpm --filter @omnispark/client tauri ios build --ci --no-sign --archive-only \
+            --config src-tauri/tauri.public.conf.json
+      - name: Package and verify the IPA
+        run: |
+          archive="apps/client/src-tauri/gen/apple/build/omnispark_iOS.xcarchive"
+          app="$archive/Products/Applications/OmniSpark.app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = "io.qzz.ppch.omnispark"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' "$app/Info.plist"
+          # single bundle id: no app extensions of any kind
+          if [ -d "$app/PlugIns" ] || [ -d "$app/Extensions" ]; then
+            echo "::error::The iOS app must not contain app extensions"; exit 1
+          fi
+          work="$RUNNER_TEMP/ipa"
+          mkdir -p "$work/Payload" dist-native
+          cp -R "$app" "$work/Payload/"
+          (cd "$work" && zip -qry "$GITHUB_WORKSPACE/dist-native/OmniSpark-ios-unsigned.ipa" Payload)
+          ls -l dist-native
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: omnispark-ios
+          path: dist-native/*.ipa
+          if-no-files-found: error
+
+  release:
+    name: Draft GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, android, ios]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag matches the app version
+        run: |
+          version=$(node -p "require('./apps/client/src-tauri/tauri.conf.json').version")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match tauri.conf.json version $version"; exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: omnispark-*
+          path: dist-native
+          merge-multiple: true
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist-native
+          sha256sum -- ./* > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
+            --title "OmniSpark $GITHUB_REF_NAME" ./*

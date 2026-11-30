@@ -1,0 +1,12 @@
+{
+  "schema": "LogicalRectSchema",
+  "valid": [
+    { "x": 0, "y": 0, "width": 0, "height": 0 },
+    { "x": -1280.5, "y": -1080, "width": 360.25, "height": 56 }
+  ],
+  "invalid": [
+    { "x": 0, "y": 0, "width": -1, "height": 0 },
+    { "x": 0, "y": 0, "height": 0 },
+    { "x": "0", "y": 0, "width": 1, "height": 1 }
+  ]
+}

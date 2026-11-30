@@ -1,0 +1,14 @@
+{
+  "schema": "ExpandSelectionWindowPayloadSchema",
+  "valid": [
+    { "selectionId": "s", "presetId": "translate", "width": 400, "height": 300 },
+    { "selectionId": "s", "presetId": "p", "width": 1200, "height": 1200 }
+  ],
+  "invalid": [
+    { "selectionId": "", "presetId": "p", "width": 400, "height": 300 },
+    { "selectionId": "s", "presetId": "", "width": 400, "height": 300 },
+    { "selectionId": "s", "presetId": "p", "width": 0, "height": 300 },
+    { "selectionId": "s", "presetId": "p", "width": 400, "height": 1201 },
+    { "selectionId": "s", "presetId": "p", "width": -5, "height": 300 }
+  ]
+}

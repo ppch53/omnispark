@@ -1,0 +1,11 @@
+{
+  "schema": "HideSelectionWindowPayloadSchema",
+  "valid": [
+    { "selectionId": "s" },
+    { "selectionId": null },
+    {}
+  ],
+  "invalid": [
+    { "selectionId": "" }
+  ]
+}

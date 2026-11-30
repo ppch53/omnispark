@@ -1,0 +1,10 @@
+{
+  "schema": "ExpandSelectionWindowResponseSchema",
+  "valid": [
+    { "placement": "below", "frame": { "x": 0, "y": 100, "width": 400, "height": 300 } }
+  ],
+  "invalid": [
+    { "placement": "left", "frame": { "x": 0, "y": 100, "width": 400, "height": 300 } },
+    { "placement": "below" }
+  ]
+}

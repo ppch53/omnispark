@@ -1,0 +1,13 @@
+{
+  "schema": "OpenConversationEventSchema",
+  "valid": [
+    { "conversationId": "c1", "focusMessageId": "m1" },
+    { "conversationId": "c1", "focusMessageId": null },
+    { "conversationId": "c1" }
+  ],
+  "invalid": [
+    { "conversationId": "" },
+    { "conversationId": "c1", "focusMessageId": "" },
+    { "focusMessageId": null }
+  ]
+}
