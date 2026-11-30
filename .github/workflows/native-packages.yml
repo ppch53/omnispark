@@ -184,6 +184,9 @@ jobs:
           KEY_ALIAS: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEY_ALIAS || '' }}
           KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEY_PASSWORD || '' }}
         run: |
+          # pin the Android user home: AGP otherwise resolves it via XDG_CONFIG_HOME on the runner
+          android_user_home="$HOME/.android"
+          echo "ANDROID_USER_HOME=$android_user_home" >> "$GITHUB_ENV"
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ]; then
             keystore="$RUNNER_TEMP/omnispark-release.jks"
             umask 077
@@ -197,9 +200,9 @@ jobs:
             echo "Release keystore configured"
           else
             # no release key: release build is signed with the Android debug key (installable test build)
-            mkdir -p "$HOME/.android"
-            if [ ! -f "$HOME/.android/debug.keystore" ]; then
-              keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android \
+            mkdir -p "$android_user_home"
+            if [ ! -f "$android_user_home/debug.keystore" ]; then
+              keytool -genkeypair -keystore "$android_user_home/debug.keystore" -storepass android \
                 -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
                 -dname "CN=Android Debug,O=Android,C=US" > /dev/null
             fi
