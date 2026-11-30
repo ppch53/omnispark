@@ -136,3 +136,10 @@ item in the frontmost app and is never used for Finder.
   `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`. The Android job prints the
   signing certificate SHA-256 to configure `ANDROID_APP_LINK_SHA256` on the
   server.
+
+  Manual runs can select `platform=macos`, `android`, or `ios` to package one
+  platform; the default `all` builds all three. macOS imports the configured
+  P12 into a temporary CI keychain and passes its identity directly to Tauri,
+  so fixed self-signed certificates do not need Apple-style names. Self-signed
+  certificate trust is limited to code signing on the disposable runner;
+  the trust setting and temporary keychain are removed after bundling.

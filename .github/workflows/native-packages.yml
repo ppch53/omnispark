@@ -15,6 +15,12 @@ name: Native packages
 
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform to package
+        type: choice
+        default: all
+        options: [all, macos, android, ios]
   push:
     tags: ["v*"]
   pull_request:
@@ -42,6 +48,7 @@ env:
 jobs:
   macos:
     name: macOS dmg
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
     runs-on: macos-latest
     timeout-minutes: 90
     env:
@@ -94,9 +101,16 @@ jobs:
           APPLE_CERTIFICATE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
           APPLE_SIGNING_IDENTITY: ${{ github.event_name != 'pull_request' && secrets.MACOS_SIGNING_IDENTITY || '' }}
         run: |
+          trap 'python3 apps/client/src-tauri/scripts/macos-signing.py cleanup' EXIT
           if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY
             echo "::notice::No signing certificate configured; the bundle is ad-hoc signed"
+          else
+            python3 apps/client/src-tauri/scripts/macos-signing.py setup
+            # Use the imported identity directly. Tauri's P12 importer only
+            # resolves Apple-prefixed certificate names and rejects our fixed
+            # self-signed identity before codesign is invoked.
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
           fi
           pnpm --filter @omnispark/client tauri build --ci --target "$MAC_TARGET" --bundles app,dmg \
             --config src-tauri/tauri.public.conf.json
@@ -121,6 +135,7 @@ jobs:
 
   android:
     name: Android apk
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'android'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -233,6 +248,7 @@ jobs:
 
   ios:
     name: iOS ipa (unsigned, SideStore)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ios'
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
