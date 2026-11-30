@@ -1,23 +1,27 @@
 #!/bin/sh
 # Host-level egress isolation for the OmniSpark deployment (defense-in-depth
 # on top of the in-process SSRF protections). NOT executed automatically —
-# review before use. Must be run as root. Idempotent: re-running flushes and
-# repopulates the dedicated chains.
+# review before use. Must be run as root. Idempotent: dedicated chains are
+# flushed and repopulated; jump rules are inserted at position 1 only when
+# absent (DOCKER-USER/INPUT are never flushed and no other chain is touched).
 #
-# Matches packets arriving on the os-edge0 bridge interface (the deterministic
-# bridge of the omnispark_edge docker network) — no subnet variables needed.
+# Matches packets arriving on the deterministic bridge interfaces of the three
+# docker networks — no subnet variables needed:
+#   - os-edge0 (omnispark_edge): server egress — upstream LLM APIs + host port.
+#   - os-sx0   (omnispark_searxng_egress): searxng egress to search engines.
+#   - os-int0  (omnispark_internal): server <-> searxng only; must never
+#     forward off-bridge (defense-in-depth on top of Docker's own internal
+#     isolation; intra-bridge traffic keeps working even with br_netfilter on).
 #
 # Two paths are covered because Docker treats them differently:
 #   - FORWARD (container -> anywhere off-host): hits the DOCKER-USER chain.
 #   - INPUT  (container -> the host itself: bridge gateway, host public IPs,
 #     published ports): never traverses FORWARD, so it needs its own chain.
-# The server -> searxng traffic uses the separate `internal` network and is
-# unaffected by these rules.
 #
 # DNS: Docker's embedded resolver (127.0.0.11) forwards to the host's
 # non-loopback upstream nameservers FROM THE CONTAINER'S network namespace, so
-# those packets traverse os-edge0 and would hit the DROP list below (cloud
-# resolvers live in dropped ranges: AWS 10.x/169.254.169.253, GCP
+# those packets traverse the egress bridges and would hit the DROP list below
+# (cloud resolvers live in dropped ranges: AWS 10.x/169.254.169.253, GCP
 # 169.254.169.254, Alibaba 100.100.2.136/138). We therefore explicitly allow
 # UDP+TCP/53 to the host's configured resolvers BEFORE the drops. Resolvers are
 # auto-detected (systemd-resolved's upstream list when present, else
@@ -25,11 +29,23 @@
 # from the host namespace). Override with:
 #   OMNISPARK_DNS_SERVERS="1.1.1.1 9.9.9.9" ./egress-firewall.example.sh
 #
-# Persistence across reboots (iptables-persistent, a systemd unit, ...) is the
-# operator's job — these rules vanish on reboot otherwise.
+# Persistence: these rules vanish on reboot. The script needs the DOCKER-USER
+# chain to exist, so it must run after dockerd; "-i" matches by interface
+# name, so the bridges need not exist yet. Example systemd oneshot:
+#   [Unit]
+#   Description=OmniSpark egress firewall
+#   After=docker.service
+#   Requires=docker.service
+#   [Service]
+#   Type=oneshot
+#   ExecStart=/bin/sh /path/to/egress-firewall.example.sh
+#   RemainAfterExit=yes
+#   [Install]
+#   WantedBy=multi-user.target
 set -eu
 
-IFACE="os-edge0"
+EGRESS_IFACES="os-edge0 os-sx0"
+HOST_IFACES="os-edge0 os-sx0 os-int0"
 
 if [ "$(id -u)" != "0" ]; then
   echo "must run as root" >&2
@@ -71,7 +87,6 @@ do
   iptables -A OMNISPARK-EGRESS -d "$net" -j DROP
 done
 iptables -A OMNISPARK-EGRESS -j RETURN
-iptables -C DOCKER-USER -i "$IFACE" -j OMNISPARK-EGRESS 2>/dev/null || iptables -I DOCKER-USER 1 -i "$IFACE" -j OMNISPARK-EGRESS
 
 iptables -N OMNISPARK-HOST 2>/dev/null || true
 iptables -F OMNISPARK-HOST
@@ -81,7 +96,15 @@ for ns in $DNS_V4; do
   iptables -A OMNISPARK-HOST -d "$ns" -p tcp --dport 53 -j ACCEPT
 done
 iptables -A OMNISPARK-HOST -j DROP
-iptables -C INPUT -i "$IFACE" -j OMNISPARK-HOST 2>/dev/null || iptables -I INPUT 1 -i "$IFACE" -j OMNISPARK-HOST
+
+for iface in $EGRESS_IFACES; do
+  iptables -C DOCKER-USER -i "$iface" -j OMNISPARK-EGRESS 2>/dev/null || iptables -I DOCKER-USER 1 -i "$iface" -j OMNISPARK-EGRESS
+done
+for iface in $HOST_IFACES; do
+  iptables -C INPUT -i "$iface" -j OMNISPARK-HOST 2>/dev/null || iptables -I INPUT 1 -i "$iface" -j OMNISPARK-HOST
+done
+# the internal bridge must never forward off-bridge
+iptables -C DOCKER-USER -i os-int0 ! -o os-int0 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -i os-int0 ! -o os-int0 -j DROP
 
 # --- IPv6 (only if the docker host has an ip6tables DOCKER-USER chain) --
 if ip6tables -L DOCKER-USER >/dev/null 2>&1; then
@@ -99,7 +122,6 @@ if ip6tables -L DOCKER-USER >/dev/null 2>&1; then
     ip6tables -A OMNISPARK-EGRESS6 -d "$net" -j DROP
   done
   ip6tables -A OMNISPARK-EGRESS6 -j RETURN
-  ip6tables -C DOCKER-USER -i "$IFACE" -j OMNISPARK-EGRESS6 2>/dev/null || ip6tables -I DOCKER-USER 1 -i "$IFACE" -j OMNISPARK-EGRESS6
 
   ip6tables -N OMNISPARK-HOST6 2>/dev/null || true
   ip6tables -F OMNISPARK-HOST6
@@ -109,8 +131,15 @@ if ip6tables -L DOCKER-USER >/dev/null 2>&1; then
     ip6tables -A OMNISPARK-HOST6 -d "$ns" -p tcp --dport 53 -j ACCEPT
   done
   ip6tables -A OMNISPARK-HOST6 -j DROP
-  ip6tables -C INPUT -i "$IFACE" -j OMNISPARK-HOST6 2>/dev/null || ip6tables -I INPUT 1 -i "$IFACE" -j OMNISPARK-HOST6
+
+  for iface in $EGRESS_IFACES; do
+    ip6tables -C DOCKER-USER -i "$iface" -j OMNISPARK-EGRESS6 2>/dev/null || ip6tables -I DOCKER-USER 1 -i "$iface" -j OMNISPARK-EGRESS6
+  done
+  for iface in $HOST_IFACES; do
+    ip6tables -C INPUT -i "$iface" -j OMNISPARK-HOST6 2>/dev/null || ip6tables -I INPUT 1 -i "$iface" -j OMNISPARK-HOST6
+  done
+  ip6tables -C DOCKER-USER -i os-int0 ! -o os-int0 -j DROP 2>/dev/null || ip6tables -I DOCKER-USER 1 -i os-int0 ! -o os-int0 -j DROP
 fi
 
-echo "egress rules installed for interface $IFACE"
+echo "egress rules installed for interfaces os-edge0 os-sx0 os-int0"
 echo "allowed DNS resolvers:${DNS_SERVERS:+ $DNS_SERVERS}"

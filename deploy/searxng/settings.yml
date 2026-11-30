@@ -10,6 +10,28 @@ use_default_settings:
       - baidu
       - sogou
 
+# keep_only only filters the upstream defaults; it does not re-enable engines
+# that ship with `disabled: true` (bing, brave, baidu, sogou). Enable them
+# explicitly so one CAPTCHA-blocked engine (duckduckgo on datacenter IPs) cannot
+# leave the default search with zero results. startpage stays upstream-inactive
+# (proof-of-work CAPTCHA). wikipedia only registers when general.contact_url is
+# set; compose passes SEARXNG_CONTACT_URL (defaults to PUBLIC_ORIGIN).
+engines:
+  - name: bing
+    disabled: false
+  - name: brave
+    disabled: false
+  - name: duckduckgo
+    disabled: false
+  - name: baidu
+    disabled: false
+  - name: sogou
+    disabled: false
+  - name: wikipedia
+    disabled: false
+    # the server only reads `results`; the upstream default is infobox-only
+    display_type: ["infobox", "list"]
+
 general:
   instance_name: omnispark-internal
 
