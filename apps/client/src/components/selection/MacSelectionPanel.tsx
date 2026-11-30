@@ -193,15 +193,15 @@ export const MacSelectionPanel: React.FC = () => {
       className="flex min-h-screen flex-col items-center justify-center p-4"
     >
       {!selectionEvent ? (
-        <div className="rounded-2xl border border-line bg-canvas-elevated/95 px-4 py-3 text-xs text-ink-secondary shadow-floating backdrop-blur-md">
-          等待划词事件唤醒…
+        <div className="rounded-2xl border border-line/80 bg-canvas-elevated/95 px-4 py-2.5 text-xs text-ink-muted shadow-floating backdrop-blur-xl">
+          等待划词…
           {!nativeBridge.isNativeTauri() ? (
             <button
               type="button"
               onClick={() => nativeBridge.triggerSimulatedMacSelection()}
-              className="ml-2 font-medium text-accent underline"
+              className="ml-2 font-medium text-accent hover:underline"
             >
-              模拟触发划词
+              模拟划词
             </button>
           ) : null}
         </div>
@@ -210,11 +210,11 @@ export const MacSelectionPanel: React.FC = () => {
         <div
           data-testid="mac-selection-capsule"
           role="toolbar"
-          aria-label="macOS 划词快捷工具条"
-          className="inline-flex items-center gap-1 rounded-full border border-line-strong bg-canvas-elevated/95 px-2 py-1.5 shadow-floating backdrop-blur-md"
+          aria-label="划词工具条"
+          className="inline-flex items-center gap-0.5 rounded-full border border-line-strong/80 bg-canvas-elevated/95 px-1.5 py-1 shadow-floating backdrop-blur-xl"
         >
           <span className="flex h-6 w-6 items-center justify-center rounded-full bg-accent text-white">
-            <Sparkles className="h-3.5 w-3.5" />
+            <Sparkles className="h-3 w-3" />
           </span>
           {presets.map((preset) => (
             <button
@@ -223,7 +223,7 @@ export const MacSelectionPanel: React.FC = () => {
               data-testid={`mac-preset-${preset.id}`}
               disabled={sessionLoading}
               onClick={() => void handleSelectPreset(preset)}
-              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:bg-accent-soft hover:text-accent"
+              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:bg-canvas-subtle disabled:opacity-45"
             >
               <span>{preset.icon}</span>
               <span>{preset.label}</span>
@@ -232,7 +232,7 @@ export const MacSelectionPanel: React.FC = () => {
           <button
             type="button"
             onClick={() => void handleClose()}
-            className="ml-0.5 rounded-full p-1 text-ink-muted hover:bg-canvas-subtle hover:text-ink"
+            className="ml-0.5 rounded-full p-1 text-ink-muted transition-colors hover:bg-canvas-subtle hover:text-ink"
             aria-label="关闭划词条"
           >
             <X className="h-3.5 w-3.5" />
@@ -243,10 +243,10 @@ export const MacSelectionPanel: React.FC = () => {
         <div
           ref={cardRef}
           data-testid="mac-selection-expanded-card"
-          className="w-full max-w-[440px] overflow-hidden rounded-2xl border border-line-strong bg-canvas-elevated/95 shadow-floating backdrop-blur-md"
+          className="w-full max-w-[440px] overflow-hidden rounded-2xl border border-line-strong/80 bg-canvas-elevated/95 shadow-floating backdrop-blur-xl"
         >
           {/* Header with Preset Switcher + Pin + Close */}
-          <div className="flex items-center justify-between border-b border-line px-3.5 py-2">
+          <div className="flex items-center justify-between border-b border-line/70 px-3 py-2">
             <div className="flex items-center gap-1 overflow-x-auto">
               {presets.map((p) => (
                 <button
@@ -265,12 +265,13 @@ export const MacSelectionPanel: React.FC = () => {
               ))}
             </div>
 
-            <div className="flex items-center gap-1 pl-2">
+            <div className="flex items-center gap-0.5 pl-2">
               <button
                 id="btn-mac-selection-pin"
                 type="button"
                 aria-pressed={pinned}
-                title={pinned ? "取消置顶固定" : "固定浮窗"}
+                aria-label={pinned ? "取消固定" : "固定窗口"}
+                title={pinned ? "取消固定" : "固定窗口"}
                 onClick={() => void togglePin()}
                 className={`rounded-lg p-1.5 transition-colors ${
                   pinned
@@ -283,7 +284,7 @@ export const MacSelectionPanel: React.FC = () => {
               <button
                 type="button"
                 onClick={() => void handleClose()}
-                className="rounded-lg p-1.5 text-ink-muted hover:bg-canvas-subtle hover:text-ink"
+                className="rounded-lg p-1.5 text-ink-muted transition-colors hover:bg-canvas-subtle hover:text-ink"
                 aria-label="关闭浮窗"
               >
                 <X className="h-3.5 w-3.5" />
@@ -292,11 +293,11 @@ export const MacSelectionPanel: React.FC = () => {
           </div>
 
           {/* Selected Source Snippet */}
-          <div className="border-b border-line/60 bg-canvas-subtle/50 px-3.5 py-2 text-xs text-ink-secondary">
+          <div className="border-b border-line/60 bg-canvas-subtle/45 px-3.5 py-2 text-xs text-ink-secondary">
             <div className="line-clamp-2">{selectionEvent.text}</div>
             {selectionEvent.truncated ? (
-              <span className="mt-1 inline-block text-[11px] text-amber-600">
-                选区超长，已安全截断前 20,000 字符
+              <span className="mt-1 inline-block text-[11px] text-amber-600 dark:text-amber-400">
+                内容过长，已截取前 20,000 字
               </span>
             ) : null}
           </div>
@@ -306,20 +307,20 @@ export const MacSelectionPanel: React.FC = () => {
             {latestReply ? (
               <SafeMarkdown markdown={latestReply} />
             ) : (
-              <div className="flex items-center gap-2 py-3 text-xs text-ink-secondary">
+              <div className="flex items-center gap-2 py-3 text-xs text-ink-muted">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
-                <span>正在极速处理…</span>
+                <span>生成中…</span>
               </div>
             )}
           </div>
 
           {/* Footer: Copy + Promote to Permanent Main Window Chat */}
-          <div className="flex items-center justify-between border-t border-line bg-canvas-subtle/35 px-3.5 py-2">
+          <div className="flex items-center justify-between border-t border-line/70 bg-canvas-subtle/30 px-3.5 py-2">
             <button
               type="button"
               disabled={!latestReply}
               onClick={() => void handleCopy()}
-              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-ink-secondary hover:bg-canvas-subtle hover:text-ink disabled:opacity-40"
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-ink-secondary transition-colors hover:bg-canvas-subtle hover:text-ink disabled:opacity-40"
             >
               {copied ? (
                 <>
@@ -329,7 +330,7 @@ export const MacSelectionPanel: React.FC = () => {
               ) : (
                 <>
                   <Copy className="h-3.5 w-3.5" />
-                  <span>复制结果</span>
+                  <span>复制</span>
                 </>
               )}
             </button>
@@ -345,10 +346,10 @@ export const MacSelectionPanel: React.FC = () => {
                   });
                 }
               }}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-accent-hover disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-45"
             >
               <MessageSquareMore className="h-3.5 w-3.5" />
-              <span>💬 续聊（转入主窗口）</span>
+              <span>续聊</span>
             </button>
           </div>
         </div>

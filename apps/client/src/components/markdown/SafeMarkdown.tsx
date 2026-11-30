@@ -1,4 +1,4 @@
-import { Check, Copy, ExternalLink, ShieldAlert } from "lucide-react";
+import { Check, Copy, ExternalLink, ImageOff } from "lucide-react";
 import { Highlight, themes } from "prism-react-renderer";
 import React, { useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
@@ -35,7 +35,7 @@ export const SafeMarkdown: React.FC<SafeMarkdownProps> = React.memo(
           return (
             <span
               className="text-ink-muted underline decoration-dotted"
-              title="已拦截不安全链接协议"
+              title="链接不可用"
             >
               {children}
             </span>
@@ -60,18 +60,18 @@ export const SafeMarkdown: React.FC<SafeMarkdownProps> = React.memo(
           <span
             role="note"
             data-testid="blocked-remote-image"
-            className="my-1.5 inline-flex items-center gap-1.5 rounded-md border border-line bg-canvas-subtle px-2.5 py-1 text-xs text-ink-secondary"
+            className="my-1.5 inline-flex items-center gap-1.5 rounded-lg border border-line/80 bg-canvas-subtle/70 px-2.5 py-1 text-xs text-ink-secondary"
           >
-            <ShieldAlert className="h-3.5 w-3.5 text-amber-500 shrink-0" />
-            <span>已阻断未授权外部图片自动加载{alt ? `（${alt}）` : ""}</span>
+            <ImageOff className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+            <span>外部图片未加载{alt ? ` · ${alt}` : ""}</span>
             {src && sanitizeLinkHref(src) ? (
               <a
                 href={sanitizeLinkHref(src)!}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="ml-1 text-accent underline"
+                className="ml-1 text-accent hover:underline"
               >
-                查看链接
+                打开
               </a>
             ) : null}
           </span>

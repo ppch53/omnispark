@@ -25,7 +25,6 @@ import {
   Paperclip,
   Quote,
   Send,
-  ShieldCheck,
   Square,
   Strikethrough,
   Underline as UnderlineIcon,
@@ -108,8 +107,7 @@ export const RichComposer: React.FC = () => {
         validate: (href) => sanitizeLinkHref(href) !== null,
       }),
       Placeholder.configure({
-        placeholder:
-          "输入问题（支持富文本排版、Cmd/Ctrl+V 粘贴截图、拖入 PDF/DOCX/MD 文档，Enter 发送 / Shift+Enter 换行）…",
+        placeholder: "输入消息…",
       }),
     ],
     editorProps: {
@@ -167,7 +165,7 @@ export const RichComposer: React.FC = () => {
       (c) => c.stage !== "ready" && c.stage !== "error",
     );
     if (hasUploading) {
-      showToast("info", "请等待附件校验上传完成后再发送");
+      showToast("info", "附件上传中");
       return;
     }
 
@@ -182,7 +180,7 @@ export const RichComposer: React.FC = () => {
     } catch (err) {
       showToast(
         "error",
-        err instanceof Error ? `富文本安全校验未通过：${err.message}` : "富文本校验未通过",
+        err instanceof Error ? `内容格式无效：${err.message}` : "内容格式无效",
       );
     }
   };
@@ -200,7 +198,7 @@ export const RichComposer: React.FC = () => {
     }
     const safe = sanitizeLinkHref(linkDraft);
     if (!safe) {
-      showToast("error", "链接仅允许 https://、http:// 或 mailto: 安全协议");
+      showToast("error", "仅支持 http(s) 或 mailto 安全协议");
       return;
     }
     editor
@@ -224,27 +222,26 @@ export const RichComposer: React.FC = () => {
 
   return (
     <section
-      aria-label="富文本消息输入区"
+      aria-label="消息输入区"
       onDragOver={(e) => {
         e.preventDefault();
         setIsDraggingOver(true);
       }}
       onDragLeave={() => setIsDraggingOver(false)}
       onDrop={handleDrop}
-      className={`mx-auto w-full max-w-3xl rounded-2xl border bg-canvas-surface shadow-soft transition-colors ${
-        isDraggingOver ? "border-accent ring-2 ring-accent/20" : "border-line"
+      className={`mx-auto w-full max-w-3xl rounded-2xl border bg-canvas-surface shadow-soft transition-colors focus-within:border-line-strong ${
+        isDraggingOver ? "border-accent ring-2 ring-accent/20" : "border-line/90"
       }`}
     >
       {/* Top Quote Follow-up Banner */}
       {composerQuote ? (
         <div
           data-testid="composer-quote-banner"
-          className="flex items-start justify-between gap-2 border-b border-line bg-accent-soft/60 px-3.5 py-2 text-xs"
+          className="flex items-start justify-between gap-2 border-b border-line/70 bg-canvas-subtle/60 px-3.5 py-2 text-xs"
         >
           <div className="flex items-start gap-2 overflow-hidden">
             <Quote className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />
             <div className="line-clamp-2 text-ink-secondary">
-              <span className="font-medium text-ink">引用追问：</span>
               {composerQuote.snippet}
             </div>
           </div>
@@ -261,15 +258,15 @@ export const RichComposer: React.FC = () => {
 
       {/* R2 Attachment Upload Chips */}
       {composerAttachments.length > 0 ? (
-        <div className="flex flex-wrap gap-2 border-b border-line px-3.5 py-2.5">
+        <div className="flex flex-wrap gap-1.5 border-b border-line/70 px-3.5 py-2">
           {composerAttachments.map((chip) => (
             <div
               key={chip.tempId}
               data-testid={`attachment-chip-${chip.stage}`}
-              className={`inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-xs ${
+              className={`inline-flex items-center gap-2 rounded-lg border px-2 py-1 text-xs ${
                 chip.stage === "error"
-                  ? "border-red-500/40 bg-red-500/10 text-red-600 dark:text-red-400"
-                  : "border-line bg-canvas text-ink"
+                  ? "border-red-500/35 bg-red-500/[0.08] text-red-600 dark:text-red-400"
+                  : "border-line/80 bg-canvas-subtle/70 text-ink"
               }`}
             >
               {chip.kind === "image" ? (
@@ -277,27 +274,23 @@ export const RichComposer: React.FC = () => {
                   <img
                     src={chip.previewUrl}
                     alt={chip.filename}
-                    className="h-6 w-6 rounded object-cover"
+                    className="h-5 w-5 rounded object-cover"
                   />
                 ) : (
-                  <ImageIcon className="h-3.5 w-3.5 text-accent" />
+                  <ImageIcon className="h-3.5 w-3.5 text-ink-secondary" />
                 )
               ) : (
-                <FileText className="h-3.5 w-3.5 text-accent" />
+                <FileText className="h-3.5 w-3.5 text-ink-secondary" />
               )}
               <span className="max-w-[150px] truncate font-medium">{chip.filename}</span>
               <span className="text-[11px] text-ink-muted tabular-nums">
                 {chip.stage === "ready"
-                  ? `${Math.max(1, Math.round(chip.sizeBytes / 1024))} KB · 就绪`
+                  ? `${Math.max(1, Math.round(chip.sizeBytes / 1024))} KB`
                   : chip.stage === "error"
                     ? chip.error ?? "失败"
-                    : chip.stage === "compressing"
-                      ? "压缩中…"
-                      : chip.stage === "presigning"
-                        ? "预签发…"
-                        : chip.stage === "uploading"
-                          ? "上传暂存…"
-                          : "魔数固化…"}
+                    : chip.stage === "compressing" || chip.stage === "verifying"
+                      ? "处理中"
+                      : "上传中"}
               </span>
               {chip.stage !== "ready" && chip.stage !== "error" ? (
                 <Loader2 className="h-3 w-3 animate-spin text-accent" />
@@ -315,11 +308,11 @@ export const RichComposer: React.FC = () => {
         </div>
       ) : null}
 
-      {/* WYSIWYG Formatting Toolbar (Strictly aligned with RichDocJsonSchema!) */}
+      {/* Quiet WYSIWYG Formatting Strip (Strictly aligned with RichDocJsonSchema!) */}
       <div
         role="toolbar"
-        aria-label="富文本格式工具栏"
-        className="relative flex flex-wrap items-center gap-0.5 border-b border-line/70 px-2.5 py-1.5 text-ink-secondary"
+        aria-label="格式工具栏"
+        className="relative flex flex-wrap items-center gap-0.5 border-b border-line/50 px-2.5 py-1 text-ink-muted"
       >
         <ToolbarIconButton
           active={Boolean(editor?.isActive("bold"))}
@@ -350,12 +343,12 @@ export const RichComposer: React.FC = () => {
           <Strikethrough className="h-3.5 w-3.5" />
         </ToolbarIconButton>
 
-        <span className="mx-1 h-4 w-px bg-line" aria-hidden="true" />
+        <span className="mx-1 h-3.5 w-px bg-line/70" aria-hidden="true" />
 
         <ToolbarIconButton
           active={Boolean(editor?.isActive("heading", { level: 2 }))}
           onClick={() => editor?.chain().focus().toggleHeading({ level: 2 }).run()}
-          label="标题 H2"
+          label="标题"
         >
           <Heading2 className="h-3.5 w-3.5" />
         </ToolbarIconButton>
@@ -376,7 +369,7 @@ export const RichComposer: React.FC = () => {
         <ToolbarIconButton
           active={Boolean(editor?.isActive("blockquote"))}
           onClick={() => editor?.chain().focus().toggleBlockquote().run()}
-          label="引用块"
+          label="引用"
         >
           <Quote className="h-3.5 w-3.5" />
         </ToolbarIconButton>
@@ -395,7 +388,7 @@ export const RichComposer: React.FC = () => {
           <FileCode2 className="h-3.5 w-3.5" />
         </ToolbarIconButton>
 
-        <span className="mx-1 h-4 w-px bg-line" aria-hidden="true" />
+        <span className="mx-1 h-3.5 w-px bg-line/70" aria-hidden="true" />
 
         {/* 6-digit Hex Text Color Swatches */}
         <div className="relative">
@@ -417,6 +410,7 @@ export const RichComposer: React.FC = () => {
                   key={sw.label}
                   type="button"
                   title={sw.label}
+                  aria-label={sw.label}
                   onClick={() => {
                     if (sw.hex) editor?.chain().focus().setColor(sw.hex).run();
                     else editor?.chain().focus().unsetColor().run();
@@ -450,6 +444,7 @@ export const RichComposer: React.FC = () => {
                   key={sw.label}
                   type="button"
                   title={sw.label}
+                  aria-label={sw.label}
                   onClick={() => {
                     if (sw.hex) {
                       editor?.chain().focus().toggleHighlight({ color: sw.hex }).run();
@@ -519,7 +514,7 @@ export const RichComposer: React.FC = () => {
         <ToolbarIconButton
           active={false}
           onClick={() => fileInputRef.current?.click()}
-          label="上传图片或 PDF/DOCX/TXT/MD 文档"
+          label="添加附件"
         >
           <Paperclip className="h-3.5 w-3.5" />
         </ToolbarIconButton>
@@ -531,25 +526,25 @@ export const RichComposer: React.FC = () => {
       </div>
 
       {/* Bottom Controls: Web Search Toggle + Provider/Model Switcher + Reasoning Effort + Send/Stop */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/60 px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-1 pb-2.5">
         <div className="flex flex-wrap items-center gap-1.5">
-          {/* Single-Step Web Search Toggle */}
+          {/* Web Search Toggle */}
           <button
             id="btn-toggle-web-search"
             type="button"
             aria-pressed={webSearchEnabled}
             onClick={() => setWebSearchEnabled(!webSearchEnabled)}
-            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
+            className={`inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
               webSearchEnabled
-                ? "border-accent/40 bg-accent-soft text-accent"
-                : "border-line bg-canvas text-ink-secondary hover:text-ink"
+                ? "border-accent/30 bg-accent-soft text-accent"
+                : "border-transparent bg-canvas-subtle/70 text-ink-secondary hover:bg-canvas-subtle hover:text-ink"
             }`}
           >
             <Globe className="h-3.5 w-3.5" />
-            <span>联网搜索</span>
+            <span>联网</span>
           </button>
 
-          {/* Provider + Model Selector (Clearly distinguishing Own vs Shared!) */}
+          {/* Provider + Model Selector */}
           <select
             id="composer-model-selector"
             aria-label="选择渠道与模型"
@@ -562,18 +557,18 @@ export const RichComposer: React.FC = () => {
               const [pid, mid] = e.target.value.split("::");
               if (pid && mid) setSelectedProviderModel(pid, mid);
             }}
-            className="max-w-[230px] truncate rounded-full border border-line bg-canvas px-2.5 py-1 text-xs font-medium text-ink focus:border-accent focus:outline-none"
+            className="h-7 max-w-[220px] truncate rounded-lg border border-transparent bg-canvas-subtle/70 px-2.5 text-xs font-medium text-ink transition-colors hover:bg-canvas-subtle focus:border-accent focus:outline-none"
           >
             {providers.map((prov) => (
               <optgroup
                 key={prov.id}
-                label={`${prov.name} (${
+                label={`${prov.name} · ${
                   prov.isShared
-                    ? "只读·亲友共享"
+                    ? "共享"
                     : prov.routeMode === "direct"
-                      ? "自有·本机直连"
-                      : "自有·VPS代理"
-                })`}
+                      ? "直连"
+                      : "代理"
+                }`}
               >
                 {prov.models.map((mod) => (
                   <option key={`${prov.id}::${mod.id}`} value={`${prov.id}::${mod.id}`}>
@@ -585,16 +580,15 @@ export const RichComposer: React.FC = () => {
           </select>
 
           {currentProvider?.isShared ? (
-            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-              <ShieldCheck className="h-3 w-3" />
-              <span>共享托管</span>
+            <span className="inline-flex h-5 items-center rounded-md bg-emerald-500/10 px-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+              共享
             </span>
           ) : null}
 
           {/* Reasoning Effort Selector (Only when active model supportsReasoning!) */}
           {currentModel?.supportsReasoning ? (
-            <div className="inline-flex items-center gap-1 rounded-full border border-line bg-canvas px-2 py-0.5 text-[11px] text-ink-secondary">
-              <Brain className="h-3 w-3 text-accent" />
+            <div className="inline-flex h-7 items-center gap-1 rounded-lg bg-canvas-subtle/70 px-2 text-xs text-ink-secondary">
+              <Brain className="h-3.5 w-3.5 text-ink-muted" />
               <select
                 id="composer-reasoning-effort"
                 aria-label="思考强度"
@@ -602,11 +596,11 @@ export const RichComposer: React.FC = () => {
                 onChange={(e) =>
                   setReasoningEffort(e.target.value as "low" | "medium" | "high")
                 }
-                className="bg-transparent font-medium text-ink focus:outline-none"
+                className="bg-transparent text-xs font-medium text-ink focus:outline-none"
               >
-                <option value="low">思考: 轻量</option>
-                <option value="medium">思考: 标准</option>
-                <option value="high">思考: 深度</option>
+                <option value="low">轻量</option>
+                <option value="medium">标准</option>
+                <option value="high">深度</option>
               </select>
             </div>
           ) : null}
@@ -618,17 +612,17 @@ export const RichComposer: React.FC = () => {
               id="btn-stop-generation"
               type="button"
               onClick={stopActiveStream}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-red-700"
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-red-600 px-3 text-xs font-medium text-white transition-colors hover:bg-red-700"
             >
               <Square className="h-3 w-3 fill-current" />
-              <span>停止生成</span>
+              <span>停止</span>
             </button>
           ) : (
             <button
               id="btn-send-message"
               type="button"
               onClick={() => void handleSubmit()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-accent-hover"
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-accent px-3 text-xs font-medium text-white transition-colors hover:bg-accent-hover"
             >
               <Send className="h-3.5 w-3.5" />
               <span>发送</span>
@@ -652,10 +646,10 @@ const ToolbarIconButton: React.FC<{
     aria-label={label}
     aria-pressed={active}
     onClick={onClick}
-    className={`rounded-lg p-1.5 transition-colors ${
+    className={`rounded-md p-1.5 transition-colors ${
       active
         ? "bg-accent-soft text-accent"
-        : "text-ink-secondary hover:bg-canvas-subtle hover:text-ink"
+        : "text-ink-muted hover:bg-canvas-subtle hover:text-ink"
     }`}
   >
     {children}

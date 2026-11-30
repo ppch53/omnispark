@@ -62,26 +62,32 @@ export const WorkspaceSidebar: React.FC = () => {
 
   return (
     <aside
-      aria-label="会话与 7 天划词历史侧边栏"
-      className="flex h-full w-72 flex-col border-r border-line bg-canvas-subtle/65 select-none"
+      aria-label="对话侧边栏"
+      className="flex h-full w-[260px] flex-col border-r border-line/80 bg-canvas-subtle/75 select-none"
     >
       {/* Brand + New Chat Header */}
-      <div className="flex items-center justify-between px-3.5 pt-3.5 pb-2.5">
+      <div className="flex h-12 shrink-0 items-center justify-between px-3">
         <div className="flex items-center gap-2">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-accent text-white shadow-sm">
-            <Sparkles className="h-4 w-4" />
+          <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-accent text-white">
+            <Sparkles className="h-3.5 w-3.5" />
           </div>
           <span className="text-sm font-semibold tracking-tight text-ink">
             OmniSpark
           </span>
           <span
-            title={`实时同步状态: ${wsStatus}`}
-            className={`h-2 w-2 rounded-full ${
+            title={
+              wsStatus === "connected"
+                ? "已同步"
+                : wsStatus === "connecting"
+                  ? "连接中"
+                  : "离线"
+            }
+            className={`h-1.5 w-1.5 rounded-full ${
               wsStatus === "connected"
                 ? "bg-emerald-500"
                 : wsStatus === "connecting"
                   ? "bg-amber-400"
-                  : "bg-slate-400"
+                  : "bg-ink-muted/50"
             }`}
           />
         </div>
@@ -89,19 +95,20 @@ export const WorkspaceSidebar: React.FC = () => {
           id="btn-new-chat"
           type="button"
           onClick={createNewChat}
-          className="inline-flex items-center gap-1 rounded-lg bg-accent px-2.5 py-1.5 text-xs font-medium text-white shadow-sm transition-colors hover:bg-accent-hover"
+          className="inline-flex items-center gap-1 rounded-lg border border-line/80 bg-canvas-surface px-2 py-1 text-xs font-medium text-ink transition-colors hover:bg-canvas"
+          aria-label="新对话"
         >
-          <MessageSquarePlus className="h-3.5 w-3.5" />
+          <MessageSquarePlus className="h-3.5 w-3.5 text-ink-secondary" />
           <span>新对话</span>
         </button>
       </div>
 
-      {/* Strict Dual-Tab Isolation: 💬 正式对话 vs ⏱️ 7 天划词历史 */}
-      <div className="px-3 py-1.5">
+      {/* Strict Dual-Tab Isolation */}
+      <div className="px-3 pt-1 pb-1.5">
         <div
           role="tablist"
           aria-label="对话分类"
-          className="grid grid-cols-2 gap-1 rounded-xl bg-canvas p-1 text-xs font-medium border border-line/70"
+          className="grid grid-cols-2 gap-1 rounded-xl bg-canvas-subtle p-1 text-xs font-medium ring-1 ring-inset ring-line/60"
         >
           <button
             id="sidebar-tab-chat"
@@ -109,16 +116,16 @@ export const WorkspaceSidebar: React.FC = () => {
             role="tab"
             aria-selected={sidebarTab === "chat"}
             onClick={() => setSidebarTab("chat")}
-            className={`flex items-center justify-center gap-1 rounded-lg py-1.5 transition-all ${
+            className={`flex items-center justify-center gap-1.5 rounded-lg py-1 transition-all ${
               sidebarTab === "chat"
                 ? "bg-canvas-surface text-ink shadow-sm"
                 : "text-ink-secondary hover:text-ink"
             }`}
           >
             <MessageSquare className="h-3.5 w-3.5" />
-            <span>正式对话</span>
+            <span>对话</span>
             <span className="text-[10px] text-ink-muted tabular-nums">
-              ({chatList.length})
+              {chatList.length}
             </span>
           </button>
 
@@ -128,16 +135,16 @@ export const WorkspaceSidebar: React.FC = () => {
             role="tab"
             aria-selected={sidebarTab === "selection"}
             onClick={() => setSidebarTab("selection")}
-            className={`flex items-center justify-center gap-1 rounded-lg py-1.5 transition-all ${
+            className={`flex items-center justify-center gap-1.5 rounded-lg py-1 transition-all ${
               sidebarTab === "selection"
                 ? "bg-canvas-surface text-ink shadow-sm"
                 : "text-ink-secondary hover:text-ink"
             }`}
           >
             <Clock className="h-3.5 w-3.5" />
-            <span>7天划词</span>
+            <span>划词</span>
             <span className="text-[10px] text-ink-muted tabular-nums">
-              ({selectionList.length})
+              {selectionList.length}
             </span>
           </button>
         </div>
@@ -152,18 +159,18 @@ export const WorkspaceSidebar: React.FC = () => {
             type="search"
             value={sidebarSearch}
             onChange={(e) => setSidebarSearch(e.target.value)}
-            placeholder={sidebarTab === "chat" ? "搜索正式对话…" : "搜索 7 天划词记录…"}
-            className="w-full rounded-xl border border-line bg-canvas-surface py-1.5 pl-8 pr-3 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+            placeholder="搜索…"
+            className="w-full rounded-lg border border-line/80 bg-canvas-surface py-1.5 pl-8 pr-2.5 text-xs text-ink placeholder:text-ink-muted/80 focus:border-accent focus:outline-none"
           />
         </div>
       </div>
 
       {/* Scrollable List */}
-      <div className="flex-1 overflow-y-auto px-2.5 py-2 space-y-1">
+      <div className="flex-1 overflow-y-auto px-2 py-1.5 space-y-0.5">
         {sidebarTab === "chat" ? (
           chatList.length === 0 ? (
-            <div className="px-3 py-8 text-center text-xs text-ink-muted">
-              暂无正式对话，点击右上角「新对话」或将划词记录升级转存
+            <div className="px-3 py-10 text-center text-xs text-ink-muted">
+              暂无对话
             </div>
           ) : (
             chatList.map((conv) => {
@@ -175,10 +182,10 @@ export const WorkspaceSidebar: React.FC = () => {
                 <div
                   key={conv.id}
                   data-testid={`chat-item-${conv.id}`}
-                  className={`group rounded-xl border px-2.5 py-2 transition-colors ${
+                  className={`group rounded-lg px-2.5 py-2 transition-colors ${
                     isSelected
-                      ? "border-accent/35 bg-canvas-surface text-ink shadow-sm"
-                      : "border-transparent hover:bg-canvas-surface/70 text-ink-secondary hover:text-ink"
+                      ? "bg-canvas-surface text-ink shadow-sm ring-1 ring-inset ring-line/70"
+                      : "text-ink-secondary hover:bg-canvas-surface/65 hover:text-ink"
                   }`}
                 >
                   {isEditing ? (
@@ -219,25 +226,25 @@ export const WorkspaceSidebar: React.FC = () => {
                       </button>
                     </div>
                   ) : isConfirmDelete ? (
-                    <div className="space-y-1.5 text-xs">
-                      <div className="font-medium text-red-600 dark:text-red-400">
-                        永久删除此对话？（墓碑不可撤销恢复）
-                      </div>
-                      <div className="flex items-center gap-1.5">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="truncate text-red-600 dark:text-red-400">
+                        删除后无法恢复
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
                         <button
                           type="button"
                           onClick={() => {
                             void deleteConversation(conv.id);
                             setConfirmDeleteId(null);
                           }}
-                          className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-red-700"
+                          className="rounded-md bg-red-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-red-700"
                         >
-                          确认删除
+                          删除
                         </button>
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteId(null)}
-                          className="rounded-lg border border-line px-2.5 py-1 text-[11px] text-ink-secondary hover:bg-canvas-subtle"
+                          className="rounded-md px-2 py-0.5 text-[11px] text-ink-secondary hover:bg-canvas-subtle"
                         >
                           取消
                         </button>
@@ -251,10 +258,10 @@ export const WorkspaceSidebar: React.FC = () => {
                         className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                       >
                         {conv.pinned ? (
-                          <Pin className="h-3 w-3 shrink-0 text-accent fill-accent" />
+                          <Pin className="h-3 w-3 shrink-0 fill-accent text-accent" />
                         ) : null}
                         <span className="truncate text-xs font-medium">
-                          {conv.title || "未命名对话"}
+                          {conv.title || "无标题"}
                         </span>
                       </button>
 
@@ -262,6 +269,7 @@ export const WorkspaceSidebar: React.FC = () => {
                         <button
                           type="button"
                           title={conv.pinned ? "取消置顶" : "置顶"}
+                          aria-label={conv.pinned ? "取消置顶" : "置顶"}
                           onClick={() => void togglePinConversation(conv.id)}
                           className="rounded p-1 text-ink-muted hover:bg-canvas-subtle hover:text-ink"
                         >
@@ -270,6 +278,7 @@ export const WorkspaceSidebar: React.FC = () => {
                         <button
                           type="button"
                           title="重命名"
+                          aria-label="重命名"
                           onClick={() => {
                             setEditDraft(conv.title);
                             setEditingId(conv.id);
@@ -281,6 +290,7 @@ export const WorkspaceSidebar: React.FC = () => {
                         <button
                           type="button"
                           title="删除"
+                          aria-label="删除"
                           onClick={() => setConfirmDeleteId(conv.id)}
                           className="rounded p-1 text-ink-muted hover:bg-red-500/10 hover:text-red-500"
                         >
@@ -294,8 +304,8 @@ export const WorkspaceSidebar: React.FC = () => {
             })
           )
         ) : selectionList.length === 0 ? (
-          <div className="px-3 py-8 text-center text-xs leading-relaxed text-ink-muted">
-            暂无未到期的 7 天划词记录。在 macOS 或 Android 选中文字触发翻译/解释后将自动同步至此。
+          <div className="px-3 py-10 text-center text-xs text-ink-muted">
+            暂无划词记录
           </div>
         ) : (
           selectionList.map((sel) => {
@@ -308,10 +318,10 @@ export const WorkspaceSidebar: React.FC = () => {
               <div
                 key={sel.id}
                 data-testid={`selection-item-${sel.id}`}
-                className={`rounded-xl border p-2.5 transition-colors ${
+                className={`rounded-xl p-2.5 transition-colors ${
                   isSelected
-                    ? "border-accent/35 bg-canvas-surface shadow-sm"
-                    : "border-line/60 bg-canvas-surface/60 hover:bg-canvas-surface"
+                    ? "bg-canvas-surface shadow-sm ring-1 ring-inset ring-line/80"
+                    : "hover:bg-canvas-surface/70"
                 }`}
               >
                 <button
@@ -333,10 +343,10 @@ export const WorkspaceSidebar: React.FC = () => {
                           : "bg-canvas-subtle text-ink-muted"
                       }`}
                     >
-                      剩 {ttlText}
+                      {ttlText}
                     </span>
                     {sel.sourceApp ? (
-                      <span className="truncate max-w-[68px] text-ink-muted">
+                      <span className="max-w-[68px] truncate text-ink-muted">
                         {sel.sourceApp}
                       </span>
                     ) : null}
@@ -346,9 +356,9 @@ export const WorkspaceSidebar: React.FC = () => {
                     type="button"
                     data-testid={`promote-btn-${sel.id}`}
                     onClick={() => void promoteSelectionConversation(sel.id)}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-accent-soft px-2.5 py-1 text-[11px] font-semibold text-accent transition-colors hover:bg-accent hover:text-white"
+                    className="inline-flex shrink-0 items-center rounded-md bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-accent hover:text-white"
                   >
-                    <span>💬 续聊</span>
+                    续聊
                   </button>
                 </div>
               </div>
@@ -358,22 +368,22 @@ export const WorkspaceSidebar: React.FC = () => {
       </div>
 
       {/* Footer User Profile + Settings Trigger */}
-      <div className="border-t border-line p-3">
+      <div className="border-t border-line/70 px-3 py-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
-            <div className="truncate text-xs font-semibold text-ink">
+            <div className="truncate text-xs font-medium text-ink">
               {user?.displayName ?? "未登录"}
             </div>
             <div className="truncate text-[11px] text-ink-muted">
-              {user?.role === "admin" ? "管理员 · Admin" : "亲友成员 · Member"} · 游标 #
-              {sync.localCursor}
+              {user?.role === "admin" ? "管理员" : "成员"}
             </div>
           </div>
           <button
             id="btn-open-settings"
             type="button"
             onClick={() => openSettings("account")}
-            className="inline-flex items-center gap-1 rounded-xl border border-line bg-canvas-surface px-2.5 py-1.5 text-xs font-medium text-ink-secondary transition-colors hover:text-ink"
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-ink-secondary transition-colors hover:bg-canvas-surface hover:text-ink"
+            aria-label="设置"
           >
             <Settings className="h-3.5 w-3.5" />
             <span>设置</span>

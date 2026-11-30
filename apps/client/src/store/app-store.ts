@@ -43,6 +43,7 @@ import {
   richDocToMarkdown,
 } from "../lib/rich-text.js";
 import {
+  OmniSparkHttpError,
   SyncEngine,
   backendAdapter,
   createInitialSyncSnapshot,
@@ -209,8 +210,15 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     // Toolbar/preset interaction never waits on these independent requests.
     refresh.promise = Promise.allSettled([get().refreshProviders(), engine.pullDelta()]).then((results) => {
       if (!isSessionCurrent(generation, userId) || engine.isDisposed()) return;
-      const failed = results.find((result) => result.status === "rejected");
-      if (failed?.status === "rejected") get().showToast("error", selectionSessionErrorMessage(failed.reason));
+      const authRequired = results.find(
+        (result): result is PromiseRejectedResult =>
+          result.status === "rejected" &&
+          result.reason instanceof OmniSparkHttpError &&
+          result.reason.code === "main_window_refresh_required",
+      );
+      if (authRequired) {
+        get().showToast("error", selectionSessionErrorMessage(authRequired.reason));
+      }
     }).finally(() => { refresh.promise = null; });
   };
 
@@ -383,7 +391,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           const matchedLegA = consumed.value;
           if (!matchedLegA) {
             // CONTRACT §2.2: MUST reject callback when local initiated state does not match!
-            get().showToast("error", "OAuth 回调安全校验未通过（State 不匹配或已超时）");
+            get().showToast("error", "登录验证已过期，请重试");
             continue;
           }
           const oauthGen = sessionGeneration;
@@ -570,7 +578,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         set({ wsStatus: status });
         if (status === "revoked") {
           void get().logoutAndPurge();
-          get().showToast("error", "当前设备会话已被吊销或账号已停用，已安全清理本地缓存");
+          get().showToast("error", "会话已失效，请重新登录");
         }
       },
       onFrame: (frame) => {
@@ -738,7 +746,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       if (serverLogoutFailed && sessionGeneration === logoutGen) {
         get().showToast(
           "error",
-          "已清空本机会话缓存，但未能确认服务端退出；请检查网络或在其他设备中手动吊销该会话",
+          "本地已退出，服务端同步退出失败",
         );
       }
     }
@@ -780,9 +788,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     await get().completeAuthenticatedSession(session.user, session.deviceId);
     get().showToast(
       "info",
-      role === "admin"
-        ? "已切换为管理员账号（林深 Admin）"
-        : "已切换为亲友子号（小满 Member · 仅见脱敏共享渠道）",
+      role === "admin" ? "已切换为管理员" : "已切换为成员",
     );
   },
 
@@ -1061,7 +1067,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       provider?.models[0];
 
     if (!provider || !model) {
-      get().showToast("error", "暂无可用模型渠道，请先在「设置 → 模型与渠道」配置");
+      get().showToast("error", "请先添加模型渠道");
       return;
     }
 
@@ -1212,12 +1218,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         if (!isSessionCurrent(myGen, myUserId) || myEngine.isDisposed()) return;
         searchCitations = searchRes.citations;
         searchContextBlock = `\n\n${searchRes.contextMarkdown}`;
-      } catch (err) {
+      } catch {
         if (!isSessionCurrent(myGen, myUserId) || myEngine.isDisposed()) return;
-        get().showToast(
-          "info",
-          err instanceof Error ? `联网检索降级跳过：${err.message}` : "联网检索暂不可用，已直接回答",
-        );
+        get().showToast("info", "联网暂不可用，已直接回答");
       }
     }
 
@@ -1745,13 +1748,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         sidebarTab: "chat",
         activeConversationId: conv.id,
       });
-      get().showToast("success", "已升级为永久正式对话，可随时跨端继续深入探讨");
+      get().showToast("success", "已转为正式对话");
       return conv;
     } catch (err) {
       if (isSessionCurrent(myGen, myUserId)) {
         get().showToast(
           "error",
-          err instanceof Error ? err.message : "划词转正失败",
+          err instanceof Error ? err.message : "转为正式对话失败",
         );
       }
       return null;
@@ -1843,10 +1846,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             confirmedOrigin,
           );
           if (invalidated) {
-            get().showToast(
-              "info",
-              "直连上游地址已变更，原绑定的本机 API Key 已自动作废，请重新录入确认",
-            );
+            get().showToast("info", "地址已变更，请重新填写 API Key");
           }
         }
       } else {
