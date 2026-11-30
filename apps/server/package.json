@@ -4,16 +4,32 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "echo 'Server M1 implementation pending M0 contract finalization (Owner: Claude)'",
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "echo 'Server tests will be added in M1'",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "vitest run",
+    "start": "node --enable-source-maps dist/index.js",
+    "dev": "tsc -p tsconfig.json && node --enable-source-maps dist/index.js",
+    "restore": "node --enable-source-maps dist/cli/restore.js",
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@omnispark/shared": "workspace:*"
+    "@hono/node-server": "2.1.11",
+    "@omnispark/shared": "workspace:*",
+    "aws4fetch": "1.0.20",
+    "better-sqlite3": "12.11.1",
+    "croner": "11.0.1",
+    "fflate": "0.8.3",
+    "hono": "4.13.19",
+    "undici": "7.30.2",
+    "unpdf": "1.9.1",
+    "ws": "8.23.0",
+    "zod": "^3.24.2"
   },
   "devDependencies": {
-    "typescript": "^5.8.2"
+    "@types/better-sqlite3": "9.6.0",
+    "@types/node": "22.20.5",
+    "@types/ws": "8.18.2",
+    "typescript": "^5.8.2",
+    "vitest": "3.2.7"
   }
 }
