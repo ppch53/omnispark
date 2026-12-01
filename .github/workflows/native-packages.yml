@@ -123,6 +123,8 @@ jobs:
           bundle="apps/client/src-tauri/target/$MAC_TARGET/release/bundle"
           app="$bundle/macos/OmniSpark.app"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = "io.qzz.ppch.omnispark"
+          version=$(node -p "require('./apps/client/src-tauri/tauri.conf.json').version")
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' "$app/Contents/Info.plist"
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -dvv "$app" 2>&1 | grep -E '^(Identifier|Authority|Signature|TeamIdentifier|CDHash)=' || true
@@ -310,6 +312,8 @@ jobs:
           archive="apps/client/src-tauri/gen/apple/build/omnispark_iOS.xcarchive"
           app="$archive/Products/Applications/OmniSpark.app"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = "io.qzz.ppch.omnispark"
+          version=$(node -p "require('./apps/client/src-tauri/tauri.conf.json').version")
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")" = "$version"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' "$app/Info.plist"
           # single bundle id: no app extensions of any kind
           if [ -d "$app/PlugIns" ] || [ -d "$app/Extensions" ]; then

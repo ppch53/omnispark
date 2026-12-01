@@ -25,6 +25,12 @@ sources plus the https App Link deep-link entry. `build.rs` independently
 embeds the same origin as `OMNISPARK_PUBLIC_ORIGIN`, which is what
 `open_oauth_url` checks start URLs against.
 
+`build:tauri` removes the Web-only CSP meta tag from the compiled HTML, so
+native WebViews enforce the deployment-specific Tauri policy without a second,
+conflicting allowlist. It verifies the actual built HTML before packaging.
+Native API requests always omit Cookie credentials, including the first login
+with an empty secure vault; the Web frontend retains Cookie authentication.
+
 Tests/lints: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
 `cargo test --locked` from this directory. Golden IPC fixtures live in
 `tests/fixtures/ipc/*.json` and are cross-validated against the Zod schemas

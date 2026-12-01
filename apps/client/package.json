@@ -1,6 +1,6 @@
 {
   "name": "@omnispark/client",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,7 +11,7 @@
     "test": "vitest run",
     "clean": "rm -rf dist",
     "tauri": "tauri",
-    "build:tauri": "VITE_USE_MOCK=false pnpm run build"
+    "build:tauri": "OMNISPARK_NATIVE_BUILD=1 VITE_USE_MOCK=false pnpm run build && node src-tauri/scripts/verify-native-frontend.mjs"
   },
   "dependencies": {
     "@omnispark/shared": "workspace:*",
