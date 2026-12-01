@@ -98,6 +98,7 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_opener::init());
 
     #[cfg(target_os = "macos")]

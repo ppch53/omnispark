@@ -88,7 +88,24 @@ const csp = [
 
 const config = {
   app: {
-    security: { csp },
+    security: {
+      csp,
+      capabilities: [
+        "main-capability",
+        "selection-capability",
+        "android-main-capability",
+        "direct-http-capability",
+        ...(extras.length ? [{
+          identifier: "deployment-direct-http",
+          description: "Native direct HTTP limited to deployment-configured upstream origins",
+          windows: ["main", "selection"],
+          permissions: [{
+            identifier: "http:default",
+            allow: dedup(extras).map((origin) => ({ url: `${origin}/*` })),
+          }],
+        }] : []),
+      ],
+    },
   },
   plugins: {
     "deep-link": {

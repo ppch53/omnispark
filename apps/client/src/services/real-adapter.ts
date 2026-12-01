@@ -994,7 +994,12 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
           localDirectCredential,
           validReq,
           combined.signal,
-          { isNativeTauri: nativeBridge.isNativeTauri() },
+          {
+            isNativeTauri: nativeBridge.isNativeTauri(),
+            ...(nativeBridge.isNativeTauri() ? {
+              fetch: (url: string, init: RequestInit) => nativeBridge.fetchDirectUpstream(url, init),
+            } : {}),
+          },
         );
         return;
       }

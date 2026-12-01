@@ -31,6 +31,13 @@ conflicting allowlist. It verifies the actual built HTML before packaging.
 Native API requests always omit Cookie credentials, including the first login
 with an empty secure vault; the Web frontend retains Cookie authentication.
 
+Direct model streams use the native HTTP plugin, keeping OS-vault API keys on
+the device and avoiding WebView CORS restrictions. Redirects and native Cookie
+storage are disabled. Default capabilities allow only the four official model
+origins; deployment-specific custom origins must be explicitly listed in
+`OMNISPARK_CSP_CONNECT_EXTRA`. The generated overlay grants those exact hosts
+to the main and selection windows, without a wildcard host permission.
+
 Tests/lints: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
 `cargo test --locked` from this directory. Golden IPC fixtures live in
 `tests/fixtures/ipc/*.json` and are cross-validated against the Zod schemas
