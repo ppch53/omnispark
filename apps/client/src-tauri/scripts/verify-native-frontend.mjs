@@ -8,6 +8,9 @@ const html = readFileSync(new URL("dist/index.html", root), "utf8");
 if (/<meta\b(?=[^>]*\bhttp-equiv\s*=\s*["']Content-Security-Policy["'])[^>]*>/i.test(html)) {
   throw new Error("Native frontend still contains a Web CSP meta tag that overrides the deployment allowlist");
 }
+if (!html.includes('data-native-app="true"') || !html.includes("user-scalable=no") || !html.includes("maximum-scale=1.0")) {
+  throw new Error("Native frontend must retain its fixed-scale viewport");
+}
 
 const base = JSON.parse(readFileSync(new URL("tauri.conf.json", new URL("../", import.meta.url)), "utf8"));
 const overlayPath = new URL("tauri.public.conf.json", new URL("../", import.meta.url));

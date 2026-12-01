@@ -273,7 +273,7 @@ const ToastOverlay: React.FC = () => {
     <div
       role="status"
       aria-live="polite"
-      className="fixed top-4 right-4 z-[60] flex max-w-sm items-center gap-2 rounded-xl border border-line/80 bg-canvas-elevated/95 px-3.5 py-2 text-xs font-medium text-ink shadow-floating backdrop-blur-md"
+      className="fixed top-[calc(env(safe-area-inset-top,0px)+1rem)] right-[calc(env(safe-area-inset-right,0px)+1rem)] z-[60] flex max-w-sm items-center gap-2 rounded-xl border border-line/80 bg-canvas-elevated/95 px-3.5 py-2 text-xs font-medium text-ink shadow-floating backdrop-blur-md"
     >
       <span
         className={`h-1.5 w-1.5 shrink-0 rounded-full ${

@@ -2,6 +2,39 @@
 
 pub mod web_auth;
 
+/// Native iOS screens keep a fixed scale; scrolling and text selection remain
+/// available. Run after each page load, once WebKit has applied its viewport.
+pub fn configure_viewport(webview: &tauri::Webview) {
+    if webview
+        .with_webview(|platform| {
+            use objc2::runtime::AnyObject;
+            use objc2_ui_kit::UIScrollView;
+
+            let inner = platform.inner() as *mut AnyObject;
+            if inner.is_null() {
+                return;
+            }
+            // Tauri runs this closure on the UI thread, and WKWebView owns the
+            // returned scroll view for the entire callback.
+            let scroll: *mut UIScrollView = unsafe { objc2::msg_send![inner, scrollView] };
+            let Some(scroll) = (unsafe { scroll.as_ref() }) else {
+                return;
+            };
+            if let Some(pinch) = scroll.pinchGestureRecognizer() {
+                pinch.setEnabled(false);
+            }
+            scroll.setBouncesZoom(false);
+            scroll.setMinimumZoomScale(1.0);
+            scroll.setMaximumZoomScale(1.0);
+            scroll.setZoomScale(1.0);
+            log::info!("iOS native viewport: pinch disabled, scale fixed at 1");
+        })
+        .is_err()
+    {
+        log::warn!("iOS viewport configuration was unavailable");
+    }
+}
+
 /// `iOS <version>` for capabilities, from NSProcessInfo.
 pub fn os_version_string() -> String {
     use objc2_foundation::NSProcessInfo;

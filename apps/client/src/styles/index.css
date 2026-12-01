@@ -187,3 +187,17 @@
 ::-webkit-scrollbar-thumb:hover {
   background: hsl(var(--text-muted) / 0.65);
 }
+
+/* Keep focus from magnifying native iOS forms or the chat composer. */
+@supports (-webkit-touch-callout: none) {
+  html[data-native-app] input,
+  html[data-native-app] textarea,
+  html[data-native-app] select,
+  html[data-native-app] .omnispark-tiptap .ProseMirror {
+    font-size: 16px;
+  }
+
+  html[data-native-app] {
+    touch-action: manipulation;
+  }
+}

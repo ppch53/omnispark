@@ -110,6 +110,13 @@ pub fn run() {
     #[cfg(target_os = "android")]
     let builder = crate::android::register(builder);
 
+    #[cfg(target_os = "ios")]
+    let builder = builder.on_page_load(|webview, payload| {
+        if payload.event() == tauri::webview::PageLoadEvent::Finished {
+            crate::ios::configure_viewport(webview);
+        }
+    });
+
     let app = builder
         .invoke_handler(tauri::generate_handler![
             commands::get_platform_capabilities,

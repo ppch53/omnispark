@@ -77,8 +77,14 @@ export const SettingsModal: React.FC = () => {
         if (e.target === e.currentTarget) closeSettings();
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-3 sm:p-6 backdrop-blur-[2px]"
+      style={{
+        paddingTop: "max(0.75rem, env(safe-area-inset-top, 0px))",
+        paddingRight: "max(0.75rem, env(safe-area-inset-right, 0px))",
+        paddingBottom: "max(0.75rem, env(safe-area-inset-bottom, 0px))",
+        paddingLeft: "max(0.75rem, env(safe-area-inset-left, 0px))",
+      }}
     >
-      <div className="flex h-[84vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-line/80 bg-canvas-surface shadow-floating sm:flex-row">
+      <div className="flex h-[84dvh] max-h-full w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-line/80 bg-canvas-surface shadow-floating sm:flex-row">
         {/* Left Navigation */}
         <nav className="flex shrink-0 gap-1 overflow-x-auto border-b border-line/70 bg-canvas-subtle/70 p-2.5 sm:w-48 sm:flex-col sm:border-b-0 sm:border-r">
           <div className="hidden px-2.5 pt-1.5 pb-2.5 text-xs font-semibold tracking-tight text-ink-muted sm:block">
