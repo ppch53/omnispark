@@ -100,7 +100,7 @@ export const App: React.FC = () => {
   const currentTheme = preferences?.theme ?? "system";
 
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-canvas text-ink">
+    <div className="app-viewport safe-area-insets flex w-full overflow-hidden bg-canvas text-ink">
       <ToastOverlay />
       <SettingsModal />
 
@@ -118,7 +118,7 @@ export const App: React.FC = () => {
           onClick={(e) => {
             if (e.target === e.currentTarget) setMobileDrawerOpen(false);
           }}
-          className="fixed inset-0 z-40 flex bg-black/35 backdrop-blur-[1px] lg:hidden"
+          className="safe-area-insets fixed inset-0 z-40 flex bg-black/35 backdrop-blur-[1px] lg:hidden"
         >
           <div className="relative flex h-full">
             <WorkspaceSidebar />
