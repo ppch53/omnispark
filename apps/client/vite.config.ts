@@ -11,6 +11,17 @@ export default defineConfig({
     react(),
     {
       name: "native-csp",
+      configResolved(config) {
+        if (process.env.OMNISPARK_NATIVE_BUILD !== "1") return;
+        try {
+          const api = new URL(config.env.VITE_API_BASE_URL as string);
+          if (api.protocol !== "https:" || api.username || api.password) {
+            throw new Error("Invalid native API origin");
+          }
+        } catch {
+          throw new Error("Native builds require an absolute HTTPS VITE_API_BASE_URL");
+        }
+      },
       transformIndexHtml: {
         order: "pre",
         handler(html) {
