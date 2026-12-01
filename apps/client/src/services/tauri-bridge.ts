@@ -1,6 +1,7 @@
 import { invoke as tauriCoreInvoke } from "@tauri-apps/api/core";
 import { listen as tauriEventListen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { fetch as nativeHttpFetch } from "@tauri-apps/plugin-http";
 import { registerSecureCredentialBackend } from "../lib/local-vault.js";
 import { NativeCredentialBackend } from "../lib/native-credential-backend.js";
 import {
@@ -57,6 +58,7 @@ type UnlistenFn = () => void;
  */
 export interface TauriRuntimeAdapter {
   getWindowLabel?: () => string;
+  fetch?: (url: string, init: RequestInit) => Promise<Response>;
   invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   listen: <T>(
     event: string,
@@ -112,6 +114,17 @@ export class NativeBridgeService {
 
   private getTauriRuntime(): TauriRuntimeAdapter {
     return this.customTauriRuntime ?? defaultTauriRuntime;
+  }
+
+  async fetchDirectUpstream(url: string, init: RequestInit): Promise<Response> {
+    if (this.customTauriRuntime) {
+      // Keep injected runtimes fully local in tests; a transport can model a
+      // native response separately from the CSP-restricted browser transport.
+      return (this.customTauriRuntime.fetch ?? fetch)(url, init);
+    }
+    // Rust transport avoids WebView CORS. Capability scopes still restrict the
+    // destination; redirects and ambient Cookie storage remain disabled.
+    return nativeHttpFetch(url, { ...init, maxRedirections: 0, connectTimeout: 5_000 });
   }
 
   /** Uses the native window label, never a URL parameter or Android launch mode. */

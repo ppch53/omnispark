@@ -1,6 +1,6 @@
 {
   "name": "@omnispark/client",
-  "version": "0.1.0",
+  "version": "0.1.5",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,11 +11,12 @@
     "test": "vitest run",
     "clean": "rm -rf dist",
     "tauri": "tauri",
-    "build:tauri": "VITE_USE_MOCK=false pnpm run build"
+    "build:tauri": "OMNISPARK_NATIVE_BUILD=1 VITE_USE_MOCK=false pnpm run build && node src-tauri/scripts/verify-native-frontend.mjs"
   },
   "dependencies": {
     "@omnispark/shared": "workspace:*",
     "@tauri-apps/api": "~2.12.5",
+    "@tauri-apps/plugin-http": "2.9.0",
     "@tiptap/extension-color": "^2.11.5",
     "@tiptap/extension-highlight": "^2.11.5",
     "@tiptap/extension-link": "^2.11.5",

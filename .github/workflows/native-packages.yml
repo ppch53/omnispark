@@ -15,6 +15,17 @@ name: Native packages
 
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform to package
+        type: choice
+        default: all
+        options: [all, macos, android, ios]
+      macos_runner:
+        description: macOS runner pool (also builds universal packages on Intel)
+        type: choice
+        default: macos-latest
+        options: [macos-latest, macos-15-intel, macos-26-intel]
   push:
     tags: ["v*"]
   pull_request:
@@ -42,7 +53,8 @@ env:
 jobs:
   macos:
     name: macOS dmg
-    runs-on: macos-latest
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_runner || 'macos-latest' }}
     timeout-minutes: 90
     env:
       MAC_TARGET: ${{ github.event_name == 'pull_request' && 'aarch64-apple-darwin' || 'universal-apple-darwin' }}
@@ -97,6 +109,12 @@ jobs:
           if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY
             echo "::notice::No signing certificate configured; the bundle is ad-hoc signed"
+          else
+            python3 apps/client/src-tauri/scripts/macos-signing.py setup
+            # Use the imported identity directly. Tauri's P12 importer only
+            # resolves Apple-prefixed certificate names and rejects our fixed
+            # self-signed identity before codesign is invoked.
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
           fi
           pnpm --filter @omnispark/client tauri build --ci --target "$MAC_TARGET" --bundles app,dmg \
             --config src-tauri/tauri.public.conf.json
@@ -105,6 +123,8 @@ jobs:
           bundle="apps/client/src-tauri/target/$MAC_TARGET/release/bundle"
           app="$bundle/macos/OmniSpark.app"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = "io.qzz.ppch.omnispark"
+          version=$(node -p "require('./apps/client/src-tauri/tauri.conf.json').version")
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' "$app/Contents/Info.plist"
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -dvv "$app" 2>&1 | grep -E '^(Identifier|Authority|Signature|TeamIdentifier|CDHash)=' || true
@@ -118,9 +138,14 @@ jobs:
           name: omnispark-macos
           path: dist-native/*.dmg
           if-no-files-found: error
+      - name: Clean up signing material
+        if: always()
+        timeout-minutes: 2
+        run: python3 apps/client/src-tauri/scripts/macos-signing.py cleanup
 
   android:
     name: Android apk
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'android'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -233,6 +258,7 @@ jobs:
 
   ios:
     name: iOS ipa (unsigned, SideStore)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ios'
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -286,6 +312,8 @@ jobs:
           archive="apps/client/src-tauri/gen/apple/build/omnispark_iOS.xcarchive"
           app="$archive/Products/Applications/OmniSpark.app"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = "io.qzz.ppch.omnispark"
+          version=$(node -p "require('./apps/client/src-tauri/tauri.conf.json').version")
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")" = "$version"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' "$app/Info.plist"
           # single bundle id: no app extensions of any kind
           if [ -d "$app/PlugIns" ] || [ -d "$app/Extensions" ]; then

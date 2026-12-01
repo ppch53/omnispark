@@ -58,6 +58,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       # tauri::generate_context! embeds the client bundle, so it must exist before cargo runs
       - name: Build the client bundle
+        env:
+          VITE_API_BASE_URL: https://chat.example.com
         run: pnpm --filter @omnispark/client run build:tauri
       - name: Rust toolchain
         run: |
@@ -97,6 +99,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Build the client bundle
+        env:
+          VITE_API_BASE_URL: https://chat.example.com
         run: pnpm --filter @omnispark/client run build:tauri
       - name: Rust toolchain
         run: |

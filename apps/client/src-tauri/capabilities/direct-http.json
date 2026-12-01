@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "direct-http-capability",
+  "description": "Native HTTPS streaming to the official direct model origins",
+  "windows": ["main", "selection"],
+  "permissions": [
+    {
+      "identifier": "http:default",
+      "allow": [
+        { "url": "https://api.openai.com/*" },
+        { "url": "https://generativelanguage.googleapis.com/*" },
+        { "url": "https://api.anthropic.com/*" },
+        { "url": "https://openrouter.ai/*" }
+      ]
+    }
+  ]
+}

@@ -135,7 +135,7 @@ export async function* streamDirectUpstream(
   credential: BoundDirectCredential,
   req: ProxyChatRequest,
   signal: AbortSignal,
-  options?: { isNativeTauri?: boolean },
+  options?: { isNativeTauri?: boolean; fetch?: (url: string, init: RequestInit) => Promise<Response> },
 ): AsyncGenerator<NormalizedSseEvent, void, unknown> {
   if (signal.aborted) {
     yield { type: "done", finishReason: "aborted" };
@@ -194,7 +194,7 @@ export async function* streamDirectUpstream(
   signal.addEventListener("abort", cancel, { once: true });
   if (signal.aborted) cancel();
   try {
-    const resp = await fetch(built.url, {
+    const resp = await (options?.fetch ?? fetch)(built.url, {
       method: built.method, headers: built.headers, body: built.body,
       redirect: "error", credentials: "omit", signal: upstreamAbort.signal,
     });

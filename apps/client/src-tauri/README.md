@@ -25,6 +25,19 @@ sources plus the https App Link deep-link entry. `build.rs` independently
 embeds the same origin as `OMNISPARK_PUBLIC_ORIGIN`, which is what
 `open_oauth_url` checks start URLs against.
 
+`build:tauri` removes the Web-only CSP meta tag from the compiled HTML, so
+native WebViews enforce the deployment-specific Tauri policy without a second,
+conflicting allowlist. It verifies the actual built HTML before packaging.
+Native API requests always omit Cookie credentials, including the first login
+with an empty secure vault; the Web frontend retains Cookie authentication.
+
+Direct model streams use the native HTTP plugin, keeping OS-vault API keys on
+the device and avoiding WebView CORS restrictions. Redirects and native Cookie
+storage are disabled. Default capabilities allow only the four official model
+origins; deployment-specific custom origins must be explicitly listed in
+`OMNISPARK_CSP_CONNECT_EXTRA`. The generated overlay grants those exact hosts
+to the main and selection windows, without a wildcard host permission.
+
 Tests/lints: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
 `cargo test --locked` from this directory. Golden IPC fixtures live in
 `tests/fixtures/ipc/*.json` and are cross-validated against the Zod schemas
@@ -136,3 +149,12 @@ item in the frontmost app and is never used for Finder.
   `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`. The Android job prints the
   signing certificate SHA-256 to configure `ANDROID_APP_LINK_SHA256` on the
   server.
+
+  Manual runs can select `platform=macos`, `android`, or `ios` to package one
+  platform; the default `all` builds all three. `macos_runner` optionally
+  selects an Intel runner pool while retaining the universal macOS target.
+  macOS imports the configured
+  P12 into a temporary CI keychain and passes its identity directly to Tauri,
+  so fixed self-signed certificates do not need Apple-style names. Self-signed
+  certificate trust is limited to code signing on the disposable runner;
+  the trust setting and temporary keychain are removed after bundling.

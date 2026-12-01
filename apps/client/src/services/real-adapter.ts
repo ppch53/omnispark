@@ -238,6 +238,14 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     return headers;
   }
 
+  private requestCredentials(): RequestCredentials {
+    // Native login is cross-origin even before a Bearer token exists. Cookie
+    // mode would require credentialed CORS, which the native API does not use.
+    return nativeBridge.isNativeTauri() || sessionStorageVault.getNativeTokens()
+      ? "omit"
+      : "include";
+  }
+
   private async requestJson<S extends z.ZodTypeAny>(
     method: string,
     path: string,
@@ -255,7 +263,6 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
       throw createStaleSessionError();
     }
 
-    const hadNativeTokens = Boolean(sessionStorageVault.getNativeTokens());
     const headers: Record<string, string> = {
       Accept: "application/json",
       ...this.buildAuthHeaders(method),
@@ -267,7 +274,7 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
     const resp = await fetch(this.resolveUrl(path), {
       method,
       headers,
-      credentials: hadNativeTokens ? "omit" : "include",
+      credentials: this.requestCredentials(),
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: reqSignal,
     });
@@ -987,13 +994,17 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
           localDirectCredential,
           validReq,
           combined.signal,
-          { isNativeTauri: nativeBridge.isNativeTauri() },
+          {
+            isNativeTauri: nativeBridge.isNativeTauri(),
+            ...(nativeBridge.isNativeTauri() ? {
+              fetch: (url: string, init: RequestInit) => nativeBridge.fetchDirectUpstream(url, init),
+            } : {}),
+          },
         );
         return;
       }
 
       const executeProxyFetch = () => {
-        const hadNativeTokens = Boolean(sessionStorageVault.getNativeTokens());
         return fetch(this.resolveUrl("/api/proxy/chat/completions"), {
           method: "POST",
           headers: {
@@ -1001,7 +1012,7 @@ export class RealBackendAdapter implements OmniSparkBackendAdapter {
             Accept: "text/event-stream",
             ...this.buildAuthHeaders("POST"),
           },
-          credentials: hadNativeTokens ? "omit" : "include",
+          credentials: this.requestCredentials(),
           body: JSON.stringify(validReq),
           signal: combined.signal,
         });
