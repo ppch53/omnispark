@@ -6,7 +6,7 @@
 
 use std::ffi::c_void;
 
-use objc2_core_foundation::{CFRange, CFRetained, CFString, CGRect};
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFRange, CFRetained, CFString, CGRect};
 
 type CFTypeRef = *const c_void;
 type AXUIElementRef = CFTypeRef;
@@ -19,6 +19,7 @@ const AX_VALUE_TYPE_CG_RECT: u32 = 3;
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> bool;
+    static kAXTrustedCheckOptionPrompt: *const CFString;
     fn AXUIElementCreateSystemWide() -> AXUIElementRef;
     fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout: f32) -> AXError;
     fn AXUIElementCopyAttributeValue(
@@ -46,40 +47,22 @@ pub fn is_process_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
+fn trust_options(prompt: bool) -> Option<CFRetained<CFDictionary<CFString, CFBoolean>>> {
+    // The typed constructor installs CFType retain/equality callbacks. NULL
+    // callbacks compare key pointers, so the OS can miss an equivalent string
+    // and dereference NULL while reading the prompt option.
+    let key = unsafe { kAXTrustedCheckOptionPrompt.as_ref() }?;
+    Some(CFDictionary::from_slices(&[key], &[CFBoolean::new(prompt)]))
+}
+
 /// Registers the app in the accessibility list (with the system prompt).
 pub fn prompt_for_trust() {
-    use objc2_core_foundation::CFBoolean;
-    // {kAXTrustedCheckOptionPrompt: true} — a one-entry CFDictionary built
-    // manually because the callback structs live in the framework itself
-    extern "C" {
-        fn CFDictionaryCreate(
-            allocator: CFTypeRef,
-            keys: *const CFTypeRef,
-            values: *const CFTypeRef,
-            num: isize,
-            key_cb: CFTypeRef,
-            value_cb: CFTypeRef,
-        ) -> CFTypeRef;
-    }
-    let key = CFString::from_str("AXTrustedCheckOptionPrompt");
-    let value = CFBoolean::new(true);
-    let keys_arr = [CFRetained::as_ptr(&key).as_ptr() as CFTypeRef];
-    let vals_arr = [value as *const objc2_core_foundation::CFBoolean as CFTypeRef];
-    let dict = unsafe {
-        CFDictionaryCreate(
-            std::ptr::null(),
-            keys_arr.as_ptr(),
-            vals_arr.as_ptr(),
-            1,
-            std::ptr::null(),
-            std::ptr::null(),
-        )
+    let Some(options) = trust_options(true) else {
+        log::warn!("accessibility prompt option is unavailable");
+        return;
     };
-    if !dict.is_null() {
-        unsafe {
-            let _ = AXIsProcessTrustedWithOptions(dict);
-            CFRelease(dict);
-        }
+    unsafe {
+        let _ = AXIsProcessTrustedWithOptions(CFRetained::as_ptr(&options).as_ptr().cast());
     }
 }
 
@@ -347,5 +330,28 @@ mod tests {
         // on CI/dev machines the value itself is environment-dependent
         let _ = is_process_trusted();
         let _ = secure_input_enabled();
+    }
+
+    #[test]
+    fn trust_prompt_option_uses_string_equality() {
+        let options = trust_options(true).expect("supported macOS prompt option");
+        let system_key = unsafe { kAXTrustedCheckOptionPrompt.as_ref() }.unwrap();
+        let equivalent_key = CFString::from_str(&system_key.to_string());
+        assert_ne!(
+            system_key as *const CFString,
+            CFRetained::as_ptr(&equivalent_key).as_ptr()
+        );
+        assert_eq!(
+            options.get(&equivalent_key).as_deref(),
+            Some(CFBoolean::new(true))
+        );
+    }
+
+    #[test]
+    fn trusted_options_without_prompt_do_not_crash() {
+        let options = trust_options(false).expect("supported macOS prompt option");
+        // Exercise the real OS API without requesting or granting permission.
+        let _ =
+            unsafe { AXIsProcessTrustedWithOptions(CFRetained::as_ptr(&options).as_ptr().cast()) };
     }
 }
