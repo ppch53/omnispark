@@ -28,6 +28,8 @@
 
 详见 [`COLLAB.md`](./COLLAB.md) 与完整接口契约 [`docs/CONTRACT.md`](./docs/CONTRACT.md)。
 
+本轮原生修复、提交范围、三端安装版本与待补验项目，见 [2026-12-01 原生修复与部署交接](./docs/NATIVE_HANDOFF_2026-12-01.md)（汇总于草稿 [PR #11](https://github.com/ppch53/omnispark/pull/11)）。
+
 ```text
 omnispark/
 ├── packages/
